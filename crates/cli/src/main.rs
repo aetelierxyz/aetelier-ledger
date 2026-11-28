@@ -4,23 +4,13 @@ use aetelier_ledger_cli::cli::Cli;
 use aetelier_ledger_cli::config::{MAINNET_TREASURY, pinned_treasury};
 use aetelier_ledger_cli::error::{CliError, Exit, Outcome};
 use aetelier_ledger_cli::flow::TerminalConfirm;
-use aetelier_ledger_cli::{Context, run};
+use aetelier_ledger_cli::{Context, printable, run};
 use clap::Parser;
 use clap::error::ErrorKind;
-
-const MAX_WARNING: usize = 512;
 
 fn emit(outcome: &Outcome) -> ExitCode {
     println!("{}", outcome.body);
     ExitCode::from(outcome.exit.code())
-}
-
-fn printable(message: &str) -> String {
-    message
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_WARNING)
-        .collect()
 }
 
 fn main() -> ExitCode {

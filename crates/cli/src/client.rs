@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use aetelier_ledger_x402::{PrepareBody, PrepareReply};
+use chrono::{DateTime, Utc};
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::{RequestBuilder, StatusCode};
 use serde::de::DeserializeOwned;
@@ -19,10 +20,21 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SUBMIT_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_MESSAGE: usize = 300;
 
+pub const LIMIT_CODES: [&str; 2] = ["topup_user_cap_reached", "topup_service_cap_reached"];
+pub const DISABLED_CODE: &str = "topup_disabled";
+
 pub struct Api {
     http: reqwest::Client,
     base: Url,
     api_key: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TopupsQuery {
+    pub state: Option<String>,
+    pub limit: Option<u32>,
+    pub before: Option<String>,
+    pub signature: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -90,13 +102,21 @@ impl Api {
             if status.is_success() {
                 return decode(&bytes, status);
             }
-            if matches!(status.as_u16(), 429 | 503) && attempt < READ_ATTEMPTS {
-                attempt += 1;
-                tokio::time::sleep(wait.unwrap_or(DEFAULT_RETRY_AFTER).min(MAX_RETRY_AFTER)).await;
-                continue;
+            let error = http_error(status.as_u16(), &bytes).with_retry_after(wait);
+            match read_retry_delay(&error) {
+                Some(delay) if attempt < READ_ATTEMPTS => {
+                    attempt += 1;
+                    tokio::time::sleep(delay).await;
+                }
+                _ => return Err(error),
             }
-            return Err(http_error(status.as_u16(), &bytes));
         }
+    }
+
+    async fn read_newer(&self, url: Url, route: &str) -> Result<Value, CliError> {
+        self.read(url, true)
+            .await
+            .map_err(|e| unsupported(e, route))
     }
 
     pub async fn catalog<T: DeserializeOwned>(&self) -> Result<T, CliError> {
@@ -136,6 +156,50 @@ impl Api {
             .await
     }
 
+    pub async fn limits(&self) -> Result<Value, CliError> {
+        self.read_newer(
+            self.url(&["api", "payments", "limits"]),
+            "GET /api/payments/limits",
+        )
+        .await
+    }
+
+    pub async fn topups(&self, query: &TopupsQuery) -> Result<Value, CliError> {
+        self.read_newer(self.topups_url(query), "GET /api/payments/topups")
+            .await
+    }
+
+    fn topups_url(&self, query: &TopupsQuery) -> Url {
+        let mut url = self.url(&["api", "payments", "topups"]);
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(state) = &query.state {
+                pairs.append_pair("state", state);
+            }
+            if let Some(limit) = query.limit {
+                pairs.append_pair("limit", &limit.to_string());
+            }
+            if let Some(before) = &query.before {
+                pairs.append_pair("before", before);
+            }
+            if let Some(signature) = &query.signature {
+                pairs.append_pair("signature", signature);
+            }
+        }
+        if url.query() == Some("") {
+            url.set_query(None);
+        }
+        url
+    }
+
+    pub async fn key_status(&self) -> Result<Value, CliError> {
+        self.read_newer(
+            self.url(&["api", "auth", "key-status"]),
+            "GET /api/auth/key-status",
+        )
+        .await
+    }
+
     pub async fn prepare(&self, sku: &str, payer: &str) -> Result<PrepareReply, CliError> {
         let request = self
             .http
@@ -146,11 +210,12 @@ impl Api {
             });
         let response = self.authed(request)?.send().await.map_err(transport)?;
         let status = response.status();
+        let wait = retry_after(response.headers());
         let bytes = response.bytes().await.map_err(transport)?;
         if status == StatusCode::PAYMENT_REQUIRED {
             return decode(&bytes, status);
         }
-        Err(http_error(status.as_u16(), &bytes))
+        Err(http_error(status.as_u16(), &bytes).with_retry_after(wait))
     }
 
     pub async fn submit(&self, sku: &str, payment_signature: &str) -> Result<SubmitAnswer, String> {
@@ -172,6 +237,16 @@ impl Api {
             body,
         })
     }
+}
+
+fn read_retry_delay(error: &CliError) -> Option<Duration> {
+    let busy = matches!(error.status(), Some(429 | 503)) && error.code() != DISABLED_CODE;
+    busy.then(|| {
+        error
+            .retry_after()
+            .unwrap_or(DEFAULT_RETRY_AFTER)
+            .min(MAX_RETRY_AFTER)
+    })
 }
 
 pub fn retry_after(headers: &HeaderMap) -> Option<Duration> {
@@ -213,6 +288,25 @@ pub fn exit_for_status(status: u16) -> Exit {
     }
 }
 
+pub fn exit_for(status: u16, code: &str) -> Exit {
+    if LIMIT_CODES.contains(&code) {
+        Exit::Limit
+    } else {
+        exit_for_status(status)
+    }
+}
+
+fn unsupported(error: CliError, route: &str) -> CliError {
+    if error.status() != Some(404) || error.code() != "not_found" {
+        return error;
+    }
+    CliError::usage(
+        "not_supported",
+        format!("the server does not offer {route}; it may run an older version than this CLI"),
+    )
+    .with_status(404)
+}
+
 fn default_code(status: u16) -> String {
     match status {
         401 => "unauthorized".into(),
@@ -242,7 +336,14 @@ pub fn http_error(status: u16, body: &[u8]) -> CliError {
     let message = field("error")
         .or_else(|| (parsed.is_none() && !text.is_empty()).then_some(text))
         .unwrap_or_else(|| format!("the server answered HTTP {status}"));
-    CliError::new(exit_for_status(status), code, message).with_status(status)
+    let resets_at = field("resets_at")
+        .and_then(|text| DateTime::parse_from_rfc3339(text.trim()).ok())
+        .map(|at| at.with_timezone(&Utc));
+    let error = CliError::new(exit_for(status, &code), code, message).with_status(status);
+    match resets_at {
+        Some(at) => error.with_resets_at(at),
+        None => error,
+    }
 }
 
 #[cfg(test)]
@@ -290,6 +391,110 @@ mod tests {
         assert_eq!(e.code(), "unauthorized");
         let long = vec![b'x'; 2000];
         assert_eq!(http_error(502, &long).body.message.len(), MAX_MESSAGE);
+    }
+
+    #[test]
+    fn cap_refusals_exit_with_limit_and_keep_the_reset_time() {
+        for code in LIMIT_CODES {
+            let body = format!(
+                r#"{{"code":"{code}","error":"daily top-up limit reached","resets_at":"2026-11-28T10:00:00.250+01:00","remaining_usdc":"0.0"}}"#
+            );
+            let e = http_error(429, body.as_bytes());
+            assert_eq!(e.exit, Exit::Limit, "{code}");
+            assert_eq!(e.code(), code);
+            assert_eq!(
+                e.to_json()["error"]["resets_at"],
+                "2026-11-28T09:00:00.250Z",
+                "{code}"
+            );
+        }
+        let e = http_error(
+            429,
+            br#"{"code":"topup_user_cap_reached","resets_at":"tomorrow"}"#,
+        );
+        assert_eq!(e.exit, Exit::Limit);
+        assert_eq!(e.body.resets_at, None);
+        let e = http_error(429, br#"{"code":"too_many_open_intents"}"#);
+        assert_eq!(e.exit, Exit::Transient);
+        assert_eq!(exit_for(503, "topup_disabled"), Exit::Transient);
+        assert_eq!(exit_for(403, "topup_not_allowed"), Exit::Auth);
+    }
+
+    #[test]
+    fn a_missing_route_is_reported_as_not_supported() {
+        let e = unsupported(http_error(404, b""), "GET /api/payments/limits");
+        assert_eq!(e.exit, Exit::Usage);
+        assert_eq!(e.code(), "not_supported");
+        assert_eq!(e.body.http_status, Some(404));
+        assert!(e.body.message.contains("GET /api/payments/limits"));
+        let e = unsupported(http_error(404, b"<html>gone</html>"), "GET /x");
+        assert_eq!(e.code(), "not_supported");
+        for (status, body, code) in [
+            (404, &br#"{"code":"memo_not_found"}"#[..], "memo_not_found"),
+            (401, &b""[..], "unauthorized"),
+            (
+                503,
+                &br#"{"code":"KEY_CHECK_UNAVAILABLE"}"#[..],
+                "KEY_CHECK_UNAVAILABLE",
+            ),
+        ] {
+            assert_eq!(unsupported(http_error(status, body), "GET /x").code(), code);
+        }
+    }
+
+    #[test]
+    fn topups_queries_carry_only_the_given_filters() {
+        let api = Api::new(Url::parse("https://host.example").unwrap(), None).unwrap();
+        assert_eq!(
+            api.topups_url(&TopupsQuery::default()).as_str(),
+            "https://host.example/api/payments/topups"
+        );
+        let page = TopupsQuery {
+            state: Some("settled".into()),
+            limit: Some(5),
+            before: Some("2026-11-28T10:00:00.123456+00:00".into()),
+            signature: None,
+        };
+        assert_eq!(
+            api.topups_url(&page).query(),
+            Some("state=settled&limit=5&before=2026-11-28T10%3A00%3A00.123456%2B00%3A00")
+        );
+        let by_signature = TopupsQuery {
+            signature: Some("5Sig".into()),
+            ..TopupsQuery::default()
+        };
+        assert_eq!(
+            api.topups_url(&by_signature).query(),
+            Some("signature=5Sig")
+        );
+    }
+
+    #[test]
+    fn reads_wait_out_busy_answers_but_not_disabled_top_ups() {
+        let answer = |status: u16, body: &str, wait: Option<u64>| {
+            http_error(status, body.as_bytes()).with_retry_after(wait.map(Duration::from_secs))
+        };
+        let cases = [
+            (answer(429, r#"{"code":"rate_limited"}"#, Some(2)), Some(2)),
+            (
+                answer(503, r#"{"code":"KEY_CHECK_UNAVAILABLE"}"#, None),
+                Some(5),
+            ),
+            (answer(503, "<html>busy</html>", Some(120)), Some(30)),
+            (answer(503, r#"{"code":"topup_disabled"}"#, None), None),
+            (answer(503, r#"{"code":"topup_disabled"}"#, Some(5)), None),
+            (answer(500, r#"{"code":"internal"}"#, None), None),
+            (answer(404, r#"{"code":"memo_not_found"}"#, None), None),
+            (CliError::transient("network_error", "down"), None),
+        ];
+        for (error, delay) in cases {
+            assert_eq!(
+                read_retry_delay(&error),
+                delay.map(Duration::from_secs),
+                "{}",
+                error.code()
+            );
+        }
     }
 
     #[test]

@@ -18,17 +18,27 @@ use serde_json::{Value, json};
 use solana_signer::Signer;
 
 use crate::cli::{Cli, Command};
-use crate::client::Api;
+use crate::client::{Api, TopupsQuery};
 use crate::config::{Endpoint, NetworkName, endpoint};
 use crate::error::{CliError, Outcome};
-use crate::flow::{BuyPlan, Confirm, Wait};
+use crate::flow::{BuyPlan, Confirm, Wait, rpc_network_mismatch};
 use crate::rpc::{RpcBalance, UsdcBalance, usdc_display};
+
+pub const MAX_PRINTED: usize = 512;
 
 pub struct Context<'a, C: Confirm> {
     pub api_key: Option<String>,
     pub mainnet_treasury: Option<Address>,
     pub confirm: &'a mut C,
     pub warn: &'a mut dyn FnMut(&str),
+}
+
+pub fn printable(message: &str) -> String {
+    message
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_PRINTED)
+        .collect()
 }
 
 fn to_json<T: Serialize>(value: &T) -> Result<Value, CliError> {
@@ -79,6 +89,22 @@ async fn dispatch<C: Confirm>(cli: Cli, ctx: Context<'_, C>) -> Result<Outcome, 
         Command::Status => to_json(&remote()?.1.status().await?)?,
         Command::Balance => to_json(&remote()?.1.entitlements().await?)?,
         Command::History { limit, offset } => to_json(&remote()?.1.ledger(limit, offset).await?)?,
+        Command::Limits => remote()?.1.limits().await?,
+        Command::Topups {
+            state,
+            limit,
+            before,
+            signature,
+        } => {
+            let query = TopupsQuery {
+                state,
+                limit,
+                before,
+                signature,
+            };
+            remote()?.1.topups(&query).await?
+        }
+        Command::Whoami => remote()?.1.key_status().await?,
         Command::Receipt { memo, wait } => {
             let (_, api) = remote()?;
             let (exit, body) = flow::receipt(&api, &memo, Wait::seconds(wait)).await?;
@@ -132,6 +158,13 @@ pub async fn address_with<B: UsdcBalance>(
     balance: &B,
 ) -> Result<Value, CliError> {
     let net = network.network();
+    let genesis = balance
+        .genesis_hash()
+        .await
+        .map_err(|e| CliError::transient("rpc_error", e))?;
+    if let Some(hash) = genesis.filter(|hash| !net.matches_genesis(hash)) {
+        return Err(rpc_network_mismatch(network.as_str(), &hash));
+    }
     let mint = Address::from_str(net.usdc_mint())
         .map_err(|e| CliError::usage("invalid_mint", e.to_string()))?;
     let held = balance
@@ -160,4 +193,66 @@ async fn address(
     };
     let rpc_url = rpc_url.unwrap_or_else(|| network.network().default_rpc_url().into());
     address_with(&owner, network, &RpcBalance::new(&rpc_url)?).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+
+    struct Rpc {
+        genesis: Result<Option<String>, String>,
+    }
+
+    impl UsdcBalance for Rpc {
+        fn usdc_balance(
+            &self,
+            _owner: &Address,
+            _mint: &Address,
+        ) -> impl Future<Output = Result<Option<u64>, String>> {
+            std::future::ready(Ok(Some(2_500_000)))
+        }
+
+        fn genesis_hash(&self) -> impl Future<Output = Result<Option<String>, String>> {
+            std::future::ready(self.genesis.clone())
+        }
+    }
+
+    #[test]
+    fn printable_drops_control_characters_and_caps_the_length() {
+        assert_eq!(printable("a\u{1b}[2Jb\nc"), "a[2Jbc");
+        assert_eq!(printable(&"x".repeat(2 * MAX_PRINTED)).len(), MAX_PRINTED);
+    }
+
+    #[tokio::test]
+    async fn address_balances_come_only_from_an_rpc_on_the_chosen_network() {
+        let owner = solana_keypair::Keypair::new().pubkey();
+        let devnet = Rpc {
+            genesis: Ok(Some("EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG".into())),
+        };
+        let out = address_with(&owner, NetworkName::Devnet, &devnet)
+            .await
+            .unwrap();
+        assert_eq!(out["usdc_balance"], "2.50");
+        assert_eq!(out["network"], "devnet");
+        let err = address_with(&owner, NetworkName::Mainnet, &devnet)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "rpc_network_mismatch");
+        assert_eq!(err.exit, crate::error::Exit::Usage);
+        let down = Rpc {
+            genesis: Err("connection refused".into()),
+        };
+        let err = address_with(&owner, NetworkName::Devnet, &down)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "rpc_error");
+        assert_eq!(err.exit, crate::error::Exit::Transient);
+        let silent = Rpc { genesis: Ok(None) };
+        assert!(
+            address_with(&owner, NetworkName::Mainnet, &silent)
+                .await
+                .is_ok()
+        );
+    }
 }

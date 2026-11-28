@@ -1,20 +1,23 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TokenKind {
     Data,
     Compute,
     Networking,
+    #[serde(untagged)]
+    Unknown(String),
 }
 
 impl TokenKind {
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             TokenKind::Data => "data",
             TokenKind::Compute => "compute",
             TokenKind::Networking => "networking",
+            TokenKind::Unknown(kind) => kind,
         }
     }
 }
@@ -39,7 +42,7 @@ impl Catalog {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReceiptState {
     Open,
@@ -47,13 +50,17 @@ pub enum ReceiptState {
     Settling,
     Settled,
     Failed,
+    #[serde(untagged)]
+    Unknown(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReceiptFailure {
     VerifyRejected,
     NotLanded,
+    #[serde(untagged)]
+    Unknown(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,8 +92,10 @@ impl TopupReceipt {
     pub fn is_final(&self) -> bool {
         match self.state {
             ReceiptState::Expired | ReceiptState::Settled => true,
-            ReceiptState::Failed => self.failure != Some(ReceiptFailure::NotLanded),
-            ReceiptState::Open | ReceiptState::Settling => false,
+            ReceiptState::Failed => {
+                matches!(self.failure, None | Some(ReceiptFailure::VerifyRejected))
+            }
+            ReceiptState::Open | ReceiptState::Settling | ReceiptState::Unknown(_) => false,
         }
     }
 }
@@ -276,13 +285,47 @@ mod tests {
             (ReceiptState::Failed, "failed"),
         ];
         for (state, wire) in cases {
-            assert_eq!(serde_json::to_value(state).unwrap(), json!(wire));
+            assert_eq!(serde_json::to_value(&state).unwrap(), json!(wire));
             let decoded: ReceiptState = serde_json::from_value(json!(wire)).unwrap();
             assert_eq!(decoded, state);
         }
         for kind in [TokenKind::Data, TokenKind::Compute, TokenKind::Networking] {
-            assert_eq!(serde_json::to_value(kind).unwrap(), json!(kind.as_str()));
+            assert_eq!(serde_json::to_value(&kind).unwrap(), json!(kind.as_str()));
+            let decoded: TokenKind = serde_json::from_value(json!(kind.as_str())).unwrap();
+            assert_eq!(decoded, kind);
         }
+    }
+
+    #[test]
+    fn values_this_version_does_not_know_decode_into_fallbacks_and_print_unchanged() {
+        let state: ReceiptState = serde_json::from_value(json!("refunded")).unwrap();
+        assert_eq!(state, ReceiptState::Unknown("refunded".into()));
+        assert_eq!(serde_json::to_value(&state).unwrap(), json!("refunded"));
+        let failure: ReceiptFailure = serde_json::from_value(json!("chargeback")).unwrap();
+        assert_eq!(failure, ReceiptFailure::Unknown("chargeback".into()));
+        let kind: TokenKind = serde_json::from_value(json!("storage")).unwrap();
+        assert_eq!(kind.as_str(), "storage");
+        assert!(serde_json::from_value::<ReceiptState>(json!(5)).is_err());
+
+        let mut wire = serde_json::to_value(settled_receipt()).unwrap();
+        wire["kind"] = json!("storage");
+        wire["state"] = json!("refunded");
+        wire["failure"] = json!("chargeback");
+        let receipt: TopupReceipt = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(receipt.kind, TokenKind::Unknown("storage".into()));
+        assert!(!receipt.is_final());
+        assert_eq!(serde_json::to_value(&receipt).unwrap(), wire);
+
+        let catalog: Catalog = serde_json::from_value(json!({"bundles": [
+            {"sku": "storage_10", "kind": "storage", "units": 10, "price_atomic": 100_000, "price_usdc": "0.1"},
+            {"sku": "data_100", "kind": "data", "units": 100, "price_atomic": 1_000_000, "price_usdc": "1.0"}
+        ]}))
+        .unwrap();
+        assert_eq!(catalog.bundle("data_100").unwrap().kind, TokenKind::Data);
+        assert_eq!(
+            catalog.bundle("storage_10").unwrap().kind.as_str(),
+            "storage"
+        );
     }
 
     #[test]
@@ -295,8 +338,17 @@ mod tests {
         assert!(with(ReceiptState::Settled, None).is_final());
         assert!(with(ReceiptState::Expired, None).is_final());
         assert!(with(ReceiptState::Failed, Some(ReceiptFailure::VerifyRejected)).is_final());
+        assert!(with(ReceiptState::Failed, None).is_final());
         assert!(!with(ReceiptState::Failed, Some(ReceiptFailure::NotLanded)).is_final());
+        assert!(
+            !with(
+                ReceiptState::Failed,
+                Some(ReceiptFailure::Unknown("chargeback".into()))
+            )
+            .is_final()
+        );
         assert!(!with(ReceiptState::Settling, None).is_final());
         assert!(!with(ReceiptState::Open, None).is_final());
+        assert!(!with(ReceiptState::Unknown("refunded".into()), None).is_final());
     }
 }

@@ -1,3 +1,6 @@
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -10,6 +13,7 @@ pub enum Exit {
     Rejected,
     Pending,
     Transient,
+    Limit,
 }
 
 impl Exit {
@@ -22,6 +26,7 @@ impl Exit {
             Exit::Rejected => 4,
             Exit::Pending => 5,
             Exit::Transient => 6,
+            Exit::Limit => 7,
         }
     }
 }
@@ -34,6 +39,10 @@ pub struct ErrorBody {
     pub http_status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -52,6 +61,8 @@ impl CliError {
                 message: message.into(),
                 http_status: None,
                 memo: None,
+                retry_after_secs: None,
+                resets_at: None,
             },
         }
     }
@@ -88,8 +99,28 @@ impl CliError {
         self
     }
 
+    pub fn with_retry_after(mut self, wait: Option<Duration>) -> Self {
+        if let Some(wait) = wait {
+            self.body.retry_after_secs = Some(wait.as_secs());
+        }
+        self
+    }
+
+    pub fn with_resets_at(mut self, at: DateTime<Utc>) -> Self {
+        self.body.resets_at = Some(at);
+        self
+    }
+
     pub fn code(&self) -> &str {
         &self.body.code
+    }
+
+    pub fn status(&self) -> Option<u16> {
+        self.body.http_status
+    }
+
+    pub fn retry_after(&self) -> Option<Duration> {
+        self.body.retry_after_secs.map(Duration::from_secs)
     }
 
     pub fn to_json(&self) -> Value {
@@ -146,6 +177,7 @@ mod tests {
             (Exit::Rejected, 4),
             (Exit::Pending, 5),
             (Exit::Transient, 6),
+            (Exit::Limit, 7),
         ];
         for (exit, code) in table {
             assert_eq!(exit.code(), code);
@@ -169,5 +201,34 @@ mod tests {
         );
         let outcome = Outcome::from(Err::<Value, _>(full));
         assert_eq!(outcome.exit, Exit::Rejected);
+    }
+
+    #[test]
+    fn error_json_carries_the_wait_and_reset_time_only_when_known() {
+        let at = DateTime::parse_from_rfc3339("2026-11-28T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let limited = CliError::new(Exit::Limit, "topup_user_cap_reached", "cap")
+            .with_status(429)
+            .with_retry_after(Some(Duration::from_secs(3600)))
+            .with_resets_at(at);
+        assert_eq!(
+            limited.to_json(),
+            json!({"error": {
+                "code": "topup_user_cap_reached",
+                "message": "cap",
+                "http_status": 429,
+                "retry_after_secs": 3600,
+                "resets_at": "2026-11-28T10:00:00Z"
+            }})
+        );
+        assert_eq!(limited.retry_after(), Some(Duration::from_secs(3600)));
+        assert_eq!(limited.status(), Some(429));
+        let bare = CliError::transient("network_error", "down").with_retry_after(None);
+        assert_eq!(
+            bare.to_json(),
+            json!({"error": {"code": "network_error", "message": "down"}})
+        );
+        assert_eq!(Outcome::from_error(limited).exit.code(), 7);
     }
 }

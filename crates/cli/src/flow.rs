@@ -2,24 +2,31 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use aetelier_ledger_x402::types::encode_header;
-use aetelier_ledger_x402::{Address, Network, PaymentPayload, SvmPayload, X402_VERSION};
+use aetelier_ledger_x402::{
+    Address, Network, PaymentPayload, PrepareReply, SvmPayload, X402_VERSION,
+};
 use serde_json::{Map, Value, json};
 use solana_keypair::Keypair;
 use solana_signer::Signer;
 use tokio::time::Instant;
 
-use crate::client::{Api, DEFAULT_RETRY_AFTER, SubmitAnswer, http_error};
+use crate::client::{Api, DEFAULT_RETRY_AFTER, DISABLED_CODE, SubmitAnswer, http_error};
 use crate::config::Endpoint;
 use crate::error::{CliError, Exit};
+use crate::printable;
 use crate::rpc::{UsdcBalance, usdc_display};
 use crate::verify::{Expectation, check_prepare};
-use crate::wire::{Catalog, ReceiptState, TopupReceipt, TopupReply};
+use crate::wire::{BundleEntry, Catalog, ReceiptState, TopupReceipt, TopupReply};
 
 pub trait Confirm {
     fn confirm(&mut self, summary: &str) -> Result<bool, CliError>;
+
+    fn prepared(&mut self, _memo: &str) {}
 }
 
 pub const MAX_WAIT: Duration = Duration::from_secs(365 * 24 * 3600);
+pub const PREPARE_RETRY_LIMIT: Duration = Duration::from_secs(60);
+const MAX_GENESIS_SHOWN: usize = 64;
 
 pub struct TerminalConfirm;
 
@@ -46,6 +53,16 @@ impl Confirm for TerminalConfirm {
             "y" | "yes"
         ))
     }
+
+    fn prepared(&mut self, memo: &str) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "{}", memo_notice(memo));
+    }
+}
+
+pub fn memo_notice(memo: &str) -> String {
+    let memo = printable(memo);
+    format!("memo: {memo}\nif this run is interrupted, run receipt {memo} before buying again")
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -82,6 +99,134 @@ pub fn receipt_exit(receipt: &TopupReceipt) -> Exit {
     }
 }
 
+pub fn rpc_network_mismatch(network: &str, genesis_hash: &str) -> CliError {
+    let shown: String = printable(genesis_hash)
+        .chars()
+        .take(MAX_GENESIS_SHOWN)
+        .collect();
+    CliError::usage(
+        "rpc_network_mismatch",
+        format!(
+            "the Solana RPC serves the chain with genesis hash {shown}, not {network}; set --rpc-url or AETELIER_RPC_URL to an RPC for {network}"
+        ),
+    )
+}
+
+pub fn prepare_retry_delay(error: &CliError) -> Option<Duration> {
+    let retryable = match error.code() {
+        DISABLED_CODE => false,
+        "topup_rate_limited" | "KEY_CHECK_UNAVAILABLE" => true,
+        _ => error.status() == Some(503),
+    };
+    let delay = error.retry_after().unwrap_or(DEFAULT_RETRY_AFTER);
+    (retryable && delay <= PREPARE_RETRY_LIMIT).then_some(delay)
+}
+
+pub fn check_receipt(
+    receipt: &TopupReceipt,
+    memo: &str,
+    bundle: &BundleEntry,
+) -> Result<(), CliError> {
+    let mut differences = Vec::new();
+    if receipt.memo != memo {
+        differences.push(format!("memo {}", printable(&receipt.memo)));
+    }
+    if receipt.sku != bundle.sku {
+        differences.push(format!("bundle {}", printable(&receipt.sku)));
+    }
+    if receipt.units != bundle.units {
+        differences.push(format!("{} units", receipt.units));
+    }
+    if receipt.amount != bundle.price_atomic {
+        differences.push(format!("{} atomic USDC", receipt.amount));
+    }
+    if differences.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::refused(
+        "receipt_mismatch",
+        format!(
+            "the receipt shows {} for a purchase of {} ({} units for {} atomic USDC); check receipt {memo} before buying again",
+            differences.join(", "),
+            bundle.sku,
+            bundle.units,
+            bundle.price_atomic
+        ),
+    )
+    .with_memo(memo))
+}
+
+async fn check_funds<B: UsdcBalance>(
+    source: &B,
+    network: Network,
+    network_name: &str,
+    payer: &Address,
+    bundle: &BundleEntry,
+    warn: &mut dyn FnMut(&str),
+) -> Result<(), CliError> {
+    match source.genesis_hash().await {
+        Ok(Some(hash)) if !network.matches_genesis(&hash) => {
+            return Err(rpc_network_mismatch(network_name, &hash));
+        }
+        Ok(_) => {}
+        Err(e) => {
+            warn(&format!(
+                "could not ask the Solana RPC which network it serves ({e}); continuing without the USDC balance check"
+            ));
+            return Ok(());
+        }
+    }
+    let mint = Address::from_str(network.usdc_mint())
+        .map_err(|e| CliError::usage("invalid_mint", e.to_string()))?;
+    match source.usdc_balance(payer, &mint).await {
+        Ok(None) => Err(CliError::rejected(
+            "no_usdc_account",
+            format!("{payer} has no USDC account yet; send USDC to {payer} first"),
+        )),
+        Ok(Some(held)) if held < bundle.price_atomic => Err(CliError::rejected(
+            "insufficient_usdc",
+            format!(
+                "{payer} holds {} USDC, {} costs {} USDC",
+                usdc_display(held),
+                bundle.sku,
+                usdc_display(bundle.price_atomic)
+            ),
+        )),
+        Ok(Some(_)) => Ok(()),
+        Err(e) => {
+            warn(&format!(
+                "could not read the USDC balance ({e}); continuing"
+            ));
+            Ok(())
+        }
+    }
+}
+
+async fn prepare(
+    api: &Api,
+    sku: &str,
+    payer: &str,
+    warn: &mut dyn FnMut(&str),
+) -> Result<(PrepareReply, Instant), CliError> {
+    let sent = Instant::now();
+    let error = match api.prepare(sku, payer).await {
+        Ok(reply) => return Ok((reply, sent)),
+        Err(error) => error,
+    };
+    let Some(delay) = prepare_retry_delay(&error) else {
+        return Err(error);
+    };
+    warn(&format!(
+        "prepare answered {}; trying once more in {} s",
+        error.code(),
+        delay.as_secs()
+    ));
+    tokio::time::sleep(delay).await;
+    let sent = Instant::now();
+    let reply = api.prepare(sku, payer).await?;
+    Ok((reply, sent))
+}
+
 pub async fn buy<B: UsdcBalance, C: Confirm>(
     api: &Api,
     balance: Option<&B>,
@@ -104,38 +249,22 @@ pub async fn buy<B: UsdcBalance, C: Confirm>(
             format!("{} is not a bundle; run catalog for the list", plan.sku),
         ));
     };
-    let mint = Address::from_str(plan.network.usdc_mint())
-        .map_err(|e| CliError::usage("invalid_mint", e.to_string()))?;
     if let Some(source) = balance {
-        match source.usdc_balance(&payer, &mint).await {
-            Ok(None) => {
-                return Err(CliError::rejected(
-                    "no_usdc_account",
-                    format!("{payer} has no USDC account yet; send USDC to {payer} first"),
-                ));
-            }
-            Ok(Some(held)) if held < bundle.price_atomic => {
-                return Err(CliError::rejected(
-                    "insufficient_usdc",
-                    format!(
-                        "{payer} holds {} USDC, {} costs {} USDC",
-                        usdc_display(held),
-                        bundle.sku,
-                        usdc_display(bundle.price_atomic)
-                    ),
-                ));
-            }
-            Ok(Some(_)) => {}
-            Err(e) => warn(&format!(
-                "could not read the USDC balance ({e}); continuing"
-            )),
-        }
+        check_funds(
+            source,
+            plan.network,
+            plan.network_name,
+            &payer,
+            &bundle,
+            warn,
+        )
+        .await?;
     }
     let mut summary = format!(
         "Buy {}: {} {} tokens for {} USDC on {}\nPayer: {payer}",
         bundle.sku,
         bundle.units,
-        bundle.kind.as_str(),
+        printable(bundle.kind.as_str()),
         usdc_display(bundle.price_atomic),
         plan.network_name
     );
@@ -145,9 +274,9 @@ pub async fn buy<B: UsdcBalance, C: Confirm>(
     if !plan.yes && !confirm.confirm(&summary)? {
         return Err(CliError::refused("declined", "purchase cancelled"));
     }
-    let sent = Instant::now();
-    let reply = api.prepare(plan.sku, &payer.to_string()).await?;
+    let (reply, sent) = prepare(api, plan.sku, &payer.to_string(), warn).await?;
     let memo = reply.memo.clone();
+    confirm.prepared(&memo);
     let expectation = Expectation {
         network: plan.network,
         payer,
@@ -179,7 +308,7 @@ pub async fn buy<B: UsdcBalance, C: Confirm>(
             ));
         }
     };
-    settle(api, answer, &memo, plan.network, plan.wait).await
+    settle(api, answer, &memo, plan.network, plan.wait, &bundle).await
 }
 
 async fn settle(
@@ -188,21 +317,24 @@ async fn settle(
     memo: &str,
     network: Network,
     wait: Wait,
+    bundle: &BundleEntry,
 ) -> Result<Value, CliError> {
     match (answer.status, answer.reply) {
         (202, _) => {
             let first = answer.retry_after;
             poll(api, memo, wait, first)
                 .await
-                .and_then(|reply| finish(reply, memo, network, None))
+                .and_then(|reply| finish(reply, memo, network, None, bundle))
         }
         (status @ (200 | 409 | 410), Some(reply)) if reply.receipt.is_some() => {
-            finish(reply, memo, network, Some(status))
+            finish(reply, memo, network, Some(status), bundle)
         }
-        (status @ 400..=499, _) => Err(http_error(status, &answer.body).with_memo(memo)),
-        (503, Some(reply)) if reply.receipt.is_some() => {
-            Err(http_error(503, &answer.body).with_memo(memo))
-        }
+        (status @ 400..=499, _) => Err(http_error(status, &answer.body)
+            .with_retry_after(answer.retry_after)
+            .with_memo(memo)),
+        (503, Some(reply)) if reply.receipt.is_some() => Err(http_error(503, &answer.body)
+            .with_retry_after(answer.retry_after)
+            .with_memo(memo)),
         (status, _) => Err(CliError::pending(
             memo,
             format!(
@@ -250,6 +382,7 @@ fn finish(
     memo: &str,
     network: Network,
     status: Option<u16>,
+    bundle: &BundleEntry,
 ) -> Result<Value, CliError> {
     let Some(receipt) = reply.receipt.clone() else {
         return Err(CliError::transient(
@@ -258,6 +391,11 @@ fn finish(
         )
         .with_memo(memo));
     };
+    let with_status = |error: CliError| match status {
+        Some(status) => error.with_status(status),
+        None => error,
+    };
+    check_receipt(&receipt, memo, bundle).map_err(with_status)?;
     match receipt_exit(&receipt) {
         Exit::Ok => {
             let signature = receipt.signature.clone();
@@ -283,11 +421,9 @@ fn finish(
                 .clone()
                 .or_else(|| receipt.error_reason.clone())
                 .unwrap_or_else(|| format!("the top-up ended as {}", reply.code));
-            let mut error = CliError::rejected(reply.code, message).with_memo(memo);
-            if let Some(status) = status {
-                error = error.with_status(status);
-            }
-            Err(error)
+            Err(with_status(
+                CliError::rejected(reply.code, message).with_memo(memo),
+            ))
         }
     }
 }
@@ -319,8 +455,24 @@ mod tests {
     use super::*;
     use crate::wire::{ReceiptFailure, TokenKind};
     use chrono::Utc;
+    use std::future::Future;
+
+    const DEVNET_GENESIS: &str = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+    const MAINNET_GENESIS: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+
+    fn bundle() -> BundleEntry {
+        BundleEntry {
+            sku: "data_100".into(),
+            kind: TokenKind::Data,
+            units: 100,
+            price_atomic: 1_000_000,
+            price_usdc: "1.0".into(),
+        }
+    }
 
     fn receipt(state: ReceiptState, failure: Option<ReceiptFailure>) -> TopupReceipt {
+        let settled = state == ReceiptState::Settled;
+        let error_reason = failure.as_ref().map(|_| "insufficient_funds".into());
         TopupReceipt {
             memo: "m1".into(),
             sku: "data_100".into(),
@@ -331,10 +483,10 @@ mod tests {
             network: Network::DEVNET_CAIP2.into(),
             payer: "payer".into(),
             state,
-            signature: (state == ReceiptState::Settled).then(|| "sig".into()),
+            signature: settled.then(|| "sig".into()),
             pending_signature: None,
             failure,
-            error_reason: failure.map(|_| "insufficient_funds".into()),
+            error_reason,
             created_at: Utc::now(),
             expires_at: Utc::now(),
             settled_at: None,
@@ -348,6 +500,53 @@ mod tests {
             receipt: Some(receipt),
             balance,
         }
+    }
+
+    struct Chain {
+        genesis: Result<Option<String>, String>,
+        held: Result<Option<u64>, String>,
+    }
+
+    impl UsdcBalance for Chain {
+        fn usdc_balance(
+            &self,
+            _owner: &Address,
+            _mint: &Address,
+        ) -> impl Future<Output = Result<Option<u64>, String>> {
+            std::future::ready(self.held.clone())
+        }
+
+        fn genesis_hash(&self) -> impl Future<Output = Result<Option<String>, String>> {
+            std::future::ready(self.genesis.clone())
+        }
+    }
+
+    struct Balanceless(Result<Option<u64>, String>);
+
+    impl UsdcBalance for Balanceless {
+        fn usdc_balance(
+            &self,
+            _owner: &Address,
+            _mint: &Address,
+        ) -> impl Future<Output = Result<Option<u64>, String>> {
+            std::future::ready(self.0.clone())
+        }
+    }
+
+    async fn funds<B: UsdcBalance>(source: &B) -> (Result<(), CliError>, Vec<String>) {
+        let payer = Keypair::new().pubkey();
+        let mut warnings = Vec::new();
+        let mut warn = |m: &str| warnings.push(m.to_string());
+        let result = check_funds(
+            source,
+            Network::SolanaDevnet,
+            "devnet",
+            &payer,
+            &bundle(),
+            &mut warn,
+        )
+        .await;
+        (result, warnings)
     }
 
     #[tokio::test]
@@ -381,11 +580,25 @@ mod tests {
                 Some(ReceiptFailure::NotLanded),
                 Exit::Pending,
             ),
+            (
+                ReceiptState::Failed,
+                Some(ReceiptFailure::Unknown("chargeback".into())),
+                Exit::Pending,
+            ),
             (ReceiptState::Settling, None, Exit::Pending),
             (ReceiptState::Open, None, Exit::Pending),
+            (
+                ReceiptState::Unknown("refunded".into()),
+                None,
+                Exit::Pending,
+            ),
         ];
         for (state, failure, exit) in cases {
-            assert_eq!(receipt_exit(&receipt(state, failure)), exit, "{state:?}");
+            assert_eq!(
+                receipt_exit(&receipt(state.clone(), failure)),
+                exit,
+                "{state:?}"
+            );
         }
     }
 
@@ -396,6 +609,7 @@ mod tests {
             "m1",
             Network::SolanaDevnet,
             Some(200),
+            &bundle(),
         )
         .unwrap();
         assert_eq!(out["memo"], "m1");
@@ -420,6 +634,7 @@ mod tests {
             "m1",
             Network::SolanaDevnet,
             Some(409),
+            &bundle(),
         )
         .unwrap_err();
         assert_eq!(e.exit, Exit::Rejected);
@@ -440,9 +655,172 @@ mod tests {
             "m1",
             Network::SolanaDevnet,
             Some(409),
+            &bundle(),
         )
         .unwrap_err();
         assert_eq!(e.exit, Exit::Pending);
         assert_eq!(e.body.memo.as_deref(), Some("m1"));
+    }
+
+    #[test]
+    fn a_receipt_for_anything_but_the_bundle_bought_is_refused() {
+        type Edit = fn(&mut TopupReceipt);
+        let edits: [(Edit, &str); 4] = [
+            (|r| r.memo = "m2".into(), "memo m2"),
+            (|r| r.sku = "data_1000".into(), "bundle data_1000"),
+            (|r| r.units = 1000, "1000 units"),
+            (|r| r.amount = 10_000_000, "10000000 atomic USDC"),
+        ];
+        for (edit, shown) in edits {
+            let mut settled = receipt(ReceiptState::Settled, None);
+            edit(&mut settled);
+            let e = finish(
+                reply("settled", settled, Some(1100)),
+                "m1",
+                Network::SolanaDevnet,
+                Some(200),
+                &bundle(),
+            )
+            .unwrap_err();
+            assert_eq!(e.exit, Exit::Refused, "{shown}");
+            assert_eq!(e.code(), "receipt_mismatch");
+            assert!(e.body.message.contains(shown), "{}", e.body.message);
+            assert_eq!(e.body.memo.as_deref(), Some("m1"));
+            assert_eq!(e.body.http_status, Some(200));
+        }
+        let mut expired = receipt(ReceiptState::Expired, None);
+        expired.units = 5;
+        let e = finish(
+            reply("intent_expired", expired, None),
+            "m1",
+            Network::SolanaDevnet,
+            None,
+            &bundle(),
+        )
+        .unwrap_err();
+        assert_eq!(e.code(), "receipt_mismatch");
+        assert_eq!(e.body.http_status, None);
+    }
+
+    #[test]
+    fn prepare_is_retried_only_for_transient_refusals_with_a_short_wait() {
+        let refusal = |status: u16, body: &str, wait: Option<u64>| {
+            http_error(status, body.as_bytes()).with_retry_after(wait.map(Duration::from_secs))
+        };
+        let cases = [
+            (
+                refusal(429, r#"{"code":"topup_rate_limited"}"#, Some(12)),
+                Some(12),
+            ),
+            (
+                refusal(503, r#"{"code":"KEY_CHECK_UNAVAILABLE"}"#, Some(5)),
+                Some(5),
+            ),
+            (
+                refusal(503, r#"{"code":"topup_unavailable"}"#, None),
+                Some(5),
+            ),
+            (refusal(503, "<html>busy</html>", Some(60)), Some(60)),
+            (refusal(503, r#"{"code":"topup_disabled"}"#, Some(5)), None),
+            (
+                refusal(503, r#"{"code":"topup_unavailable"}"#, Some(61)),
+                None,
+            ),
+            (
+                refusal(429, r#"{"code":"too_many_open_intents"}"#, Some(3)),
+                None,
+            ),
+            (
+                refusal(429, r#"{"code":"topup_user_cap_reached"}"#, Some(30)),
+                None,
+            ),
+            (
+                refusal(429, r#"{"code":"topup_service_cap_reached"}"#, None),
+                None,
+            ),
+            (refusal(500, r#"{"code":"internal"}"#, None), None),
+            (refusal(502, "", None), None),
+            (refusal(403, r#"{"code":"email_not_verified"}"#, None), None),
+            (CliError::transient("network_error", "down"), None),
+        ];
+        for (error, delay) in cases {
+            assert_eq!(
+                prepare_retry_delay(&error),
+                delay.map(Duration::from_secs),
+                "{}",
+                error.code()
+            );
+        }
+    }
+
+    #[test]
+    fn the_memo_is_printed_on_a_line_of_its_own() {
+        let notice = memo_notice("331469ddc68c4665a5df13b97b2f437b");
+        assert_eq!(
+            notice.lines().collect::<Vec<_>>(),
+            [
+                "memo: 331469ddc68c4665a5df13b97b2f437b",
+                "if this run is interrupted, run receipt 331469ddc68c4665a5df13b97b2f437b before buying again",
+            ]
+        );
+        let injected = memo_notice("m1\nmemo: m2");
+        assert_eq!(injected.lines().count(), 2, "{injected}");
+        assert_eq!(
+            injected
+                .lines()
+                .filter(|line| line.starts_with("memo: "))
+                .count(),
+            1,
+            "{injected}"
+        );
+    }
+
+    #[test]
+    fn an_rpc_on_another_cluster_is_named_without_echoing_long_text() {
+        let e = rpc_network_mismatch("devnet", MAINNET_GENESIS);
+        assert_eq!(e.exit, Exit::Usage);
+        assert_eq!(e.code(), "rpc_network_mismatch");
+        assert!(e.body.message.contains(MAINNET_GENESIS));
+        let long = format!("{}\u{1b}[2J", "x".repeat(500));
+        let message = rpc_network_mismatch("mainnet", &long).body.message;
+        assert!(!message.contains('\u{1b}'));
+        assert!(!message.contains(&"x".repeat(65)));
+    }
+
+    #[tokio::test]
+    async fn the_rpc_must_serve_the_chosen_network_before_its_balance_counts() {
+        let chain = |genesis: Result<Option<&str>, &str>, held: Result<Option<u64>, &str>| Chain {
+            genesis: genesis
+                .map(|g| g.map(str::to_string))
+                .map_err(str::to_string),
+            held: held.map_err(str::to_string),
+        };
+        let (result, warnings) =
+            funds(&chain(Ok(Some(MAINNET_GENESIS)), Ok(Some(5_000_000)))).await;
+        assert_eq!(result.unwrap_err().code(), "rpc_network_mismatch");
+        assert!(warnings.is_empty());
+
+        let (result, warnings) = funds(&chain(Ok(Some(DEVNET_GENESIS)), Ok(Some(5_000_000)))).await;
+        assert!(result.is_ok());
+        assert!(warnings.is_empty());
+
+        let (result, _) = funds(&chain(Ok(Some(DEVNET_GENESIS)), Ok(Some(10)))).await;
+        assert_eq!(result.unwrap_err().code(), "insufficient_usdc");
+
+        let (result, _) = funds(&chain(Ok(Some(DEVNET_GENESIS)), Ok(None))).await;
+        assert_eq!(result.unwrap_err().code(), "no_usdc_account");
+
+        let (result, warnings) = funds(&chain(Err("connection refused"), Ok(Some(10)))).await;
+        assert!(result.is_ok());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("connection refused"));
+
+        let (result, warnings) = funds(&Balanceless(Err("connection refused".into()))).await;
+        assert!(result.is_ok());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("connection refused"));
+
+        let (result, _) = funds(&Balanceless(Ok(Some(10)))).await;
+        assert_eq!(result.unwrap_err().code(), "insufficient_usdc");
     }
 }

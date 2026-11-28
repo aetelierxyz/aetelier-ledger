@@ -11,6 +11,10 @@ pub trait UsdcBalance {
         owner: &Address,
         mint: &Address,
     ) -> impl Future<Output = Result<Option<u64>, String>>;
+
+    fn genesis_hash(&self) -> impl Future<Output = Result<Option<String>, String>> {
+        std::future::ready(Ok(None))
+    }
 }
 
 pub struct RpcBalance {
@@ -38,6 +42,14 @@ impl UsdcBalance for RpcBalance {
                 .await
                 .map_err(|e| e.to_string())
         }
+    }
+
+    async fn genesis_hash(&self) -> Result<Option<String>, String> {
+        self.rpc
+            .genesis_hash()
+            .await
+            .map(Some)
+            .map_err(|e| e.to_string())
     }
 }
 
