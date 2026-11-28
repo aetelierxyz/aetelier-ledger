@@ -15,14 +15,15 @@ The transaction builder and the command line client behind Aetelier token top-up
 
 | Crate | Path | What it does |
 |---|---|---|
-| `aetelier-ledger-x402` | `crates/x402` | x402 v2 wire types, the Solana `exact`-scheme USDC transfer builder, the checks on a signed submission, Solana network constants and a balance-only RPC client |
-| `aetelier-ledger-cli` | `crates/cli` | The `aetelier-ledger-cli` binary: catalog, status, balance, history, buy, receipt, keygen and address. See [crates/cli/README.md](crates/cli/README.md) |
+| `aetelier-ledger-x402` | `crates/x402` | x402 v2 wire types, the Solana `exact`-scheme USDC transfer builder, the checks on a signed submission, Solana network constants and a read-only RPC client for balances and the genesis hash |
+| `aetelier-ledger-cli` | `crates/cli` | The `aetelier-ledger-cli` binary: catalog, status, balance, history, limits, buy, receipt, topups, whoami, keygen and address. See [crates/cli/README.md](crates/cli/README.md) |
 
 ## One builder on both sides
 
 - The Aetelier top-up endpoint builds every payment transaction with `aetelier-ledger-x402` (`TopupTx::build`).
 - `aetelier-ledger-cli buy` rebuilds that transaction locally from the payment requirements with the same crate and signs only if it is byte for byte identical to the one the server prepared. Anything else is refused with `transaction_mismatch` before signing.
 - A settled devnet payment is captured in `crates/x402/testdata` and rebuilt byte for byte by the tests.
+- The tests also build and sign a fixed mainnet purchase and compare it with the bytes release v0.0.2 produced for the same inputs.
 - `bincode` and the Solana crates are pinned to exact versions in `Cargo.toml`, so the serialised bytes cannot change without a change to this repository.
 - On mainnet the CLI pays only the Aetelier treasury built into the binary, `74voCLtQkUTUU51pKC3zf38wCmbnE6rNmt284pWGsFNf` (USDC account `GKJmKAryG2nZEDVNz99CkM4LZwP5JAeGARq1zo5NBQHg`); any other `payTo` is refused with `pay_to_mismatch` before signing.
 

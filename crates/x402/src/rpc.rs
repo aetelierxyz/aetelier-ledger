@@ -79,6 +79,18 @@ impl SolanaRpc {
             Err(e) => Err(e),
         }
     }
+
+    pub async fn genesis_hash(&self) -> Result<String, X402Error> {
+        genesis_of(self.call("getGenesisHash", json!([])).await?)
+    }
+}
+
+fn genesis_of(result: Value) -> Result<String, X402Error> {
+    result
+        .as_str()
+        .filter(|hash| !hash.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| X402Error::Rpc("getGenesisHash: no hash".into()))
 }
 
 #[cfg(test)]
@@ -137,6 +149,15 @@ mod tests {
             interpret_rpc("getTransaction", 200, body),
             Err(X402Error::UnsupportedTxVersion(_))
         ));
+    }
+
+    #[test]
+    fn genesis_results_must_be_a_hash_string() {
+        let hash = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+        assert_eq!(genesis_of(json!(hash)).unwrap(), hash);
+        for result in [json!(""), json!(null), json!(5), json!({"hash": hash})] {
+            assert!(matches!(genesis_of(result), Err(X402Error::Rpc(_))));
+        }
     }
 
     #[test]

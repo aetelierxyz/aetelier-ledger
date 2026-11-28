@@ -722,6 +722,31 @@ mod golden_tests {
         TopupTx::from_base64(&b64).unwrap().message_bytes().unwrap()
     }
 
+    const RELEASE_0_0_2_PAYER: &str = "GmaDrppBC7P5ARKV8g3djiwP89vz1jLK23V2GBjuAEGB";
+    const RELEASE_0_0_2_UNSIGNED: &str = "AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAIBBAiYP4Sf5lqL2+9NQQBdW3yWaU8zrgYN5x/39Bg8PESVVOpKbGPinFIKvvVQexMuxfmVR3auvr57kkIe6mkURtIsZzAuSRiU10kupr5PkU6k9F+hQuZFhnyRZKJ21d128Hbjj9gkMvEyCTw/8M9RNYB0r8FK82hHFIxpPv3YtY5OYwMGRm/lIRcy/+ytunLDm+e8jOW7xfcSayxDmzpAAAAABUpTWpkpIQZNJOhxYNo4fHw1td28kruB5B+oQEEFRI0G3fbh12Whk9nL4UbO63msHLSF7V9bN5E6jPWFfv8Aqcb6evO+2606PWXzaqvJdDGxu+TC0vbg5HymAgNFL11hCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkEBAAFAiBOAAAEAAkDAQAAAAAAAAAGBAIHAwEKDEBCDwAAAAAABgUAIDMzMTQ2OWRkYzY4YzQ2NjVhNWRmMTNiOTdiMmY0MzdiAA==";
+    const RELEASE_0_0_2_SIGNED: &str = "AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACKSOhcIF4ROXRWQWUATwvtoqjsFLvgn2wVHWICT4EQ809utqZpE6ndd25pRbab1Bx3/Fxyi5rhJ2d2PmQSg10LgAIBBAiYP4Sf5lqL2+9NQQBdW3yWaU8zrgYN5x/39Bg8PESVVOpKbGPinFIKvvVQexMuxfmVR3auvr57kkIe6mkURtIsZzAuSRiU10kupr5PkU6k9F+hQuZFhnyRZKJ21d128Hbjj9gkMvEyCTw/8M9RNYB0r8FK82hHFIxpPv3YtY5OYwMGRm/lIRcy/+ytunLDm+e8jOW7xfcSayxDmzpAAAAABUpTWpkpIQZNJOhxYNo4fHw1td28kruB5B+oQEEFRI0G3fbh12Whk9nL4UbO63msHLSF7V9bN5E6jPWFfv8Aqcb6evO+2606PWXzaqvJdDGxu+TC0vbg5HymAgNFL11hCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkEBAAFAiBOAAAEAAkDAQAAAAAAAAAGBAIHAwEKDEBCDwAAAAAABgUAIDMzMTQ2OWRkYzY4YzQ2NjVhNWRmMTNiOTdiMmY0MzdiAA==";
+
+    #[test]
+    fn fixed_inputs_build_and_sign_the_bytes_release_0_0_2_produced() {
+        let payer = Keypair::new_from_array([7u8; 32]);
+        assert_eq!(payer.pubkey().to_string(), RELEASE_0_0_2_PAYER);
+        let mut tx = TopupTx::build(&BuildParams::usdc(
+            Address::from_str_const("BFK9TLC3edb13K6v4YyH3DwPb5DSUpkWvb7XnqCL9b4F"),
+            payer.pubkey(),
+            Address::from_str_const("74voCLtQkUTUU51pKC3zf38wCmbnE6rNmt284pWGsFNf"),
+            Address::from_str_const(Network::MAINNET_USDC),
+            1_000_000,
+            "331469ddc68c4665a5df13b97b2f437b",
+            Hash::new_from_array([9u8; 32]),
+        ))
+        .unwrap();
+        assert_eq!(tx.to_base64().unwrap(), RELEASE_0_0_2_UNSIGNED);
+        tx.sign_with_payer(&payer).unwrap();
+        assert_eq!(tx.to_base64().unwrap(), RELEASE_0_0_2_SIGNED);
+        let message = tx.message_bytes().unwrap();
+        TopupTx::from_submission(RELEASE_0_0_2_SIGNED, &message, &payer.pubkey()).unwrap();
+    }
+
     #[test]
     fn captured_settlement_rebuilds_byte_for_byte_from_its_inputs() {
         let b64 = settled_result()["transaction"][0]

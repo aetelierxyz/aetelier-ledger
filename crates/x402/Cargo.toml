@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "x402 v2 wire types, the Solana exact-scheme USDC top-up transaction builder and a balance-only Solana RPC client."
+description = "x402 v2 wire types, the Solana exact-scheme USDC top-up transaction builder and a read-only Solana RPC client."
 
 [lints]
 workspace = true
