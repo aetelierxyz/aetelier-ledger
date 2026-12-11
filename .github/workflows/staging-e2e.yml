@@ -1,0 +1,62 @@
+name: staging-e2e
+
+on:
+  workflow_dispatch:
+    inputs:
+      sku:
+        description: Bundle to buy in the happy path
+        default: data_100
+        required: true
+      failure_paths:
+        description: Also run the client-side refusal checks (S3)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-e2e
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  e2e:
+    name: staging devnet e2e
+    if: github.repository == 'aetelierxyz/aetelier-ledger'
+    runs-on: ubuntu-24.04
+    environment: staging-e2e
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d
+        with:
+          toolchain: 1.99.0
+      - name: build the CLI at this ref
+        run: cargo build --locked --release -p aetelier-ledger-cli
+      - name: write the payer keypair
+        env:
+          PAYER_KEYPAIR: ${{ secrets.STAGING_DEVNET_PAYER_KEYPAIR }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "$PAYER_KEYPAIR" > "$RUNNER_TEMP/payer.json"
+      - name: run
+        env:
+          CLI: ${{ github.workspace }}/target/release/aetelier-ledger-cli
+          AETELIER_URL: ${{ vars.AETELIER_STAGING_URL || 'https://staging.aetelier.xyz' }}
+          AETELIER_API_KEY: ${{ secrets.AETELIER_STAGING_API_KEY }}
+          AETELIER_NETWORK: devnet
+          AETELIER_PAYER_KEYPAIR: ${{ runner.temp }}/payer.json
+          AETELIER_RPC_URL: ${{ vars.DEVNET_RPC_URL }}
+          SKU: ${{ inputs.sku }}
+          FAILURE_PATHS: ${{ inputs.failure_paths }}
+        run: bash .github/scripts/staging-e2e.sh
+      - name: remove the payer keypair
+        if: always()
+        run: rm -f "$RUNNER_TEMP/payer.json"
