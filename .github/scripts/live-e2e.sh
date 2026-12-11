@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-: "${CLI:?}" "${AETELIER_URL:?}" "${AETELIER_API_KEY:?}" "${SKU:?}"
+: "${CLI:?}" "${AETELIER_NETWORK:?}" "${AETELIER_URL:?}" "${AETELIER_API_KEY:?}" "${SKU:?}"
 [ -n "${AETELIER_RPC_URL:-}" ] || unset AETELIER_RPC_URL
 BASE="${AETELIER_URL%/}"
 OUT="$(mktemp -d)"
 FAILED=0
 SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
-echo "## staging-e2e: $SKU on $BASE" >> "$SUMMARY"
+echo "## live e2e: $SKU on $BASE ($AETELIER_NETWORK)" >> "$SUMMARY"
 
 pass() { echo "PASS $1"; echo "- :white_check_mark: $1" >> "$SUMMARY"; }
 fail() { echo "::error::FAIL $1"; echo "- :x: $1" >> "$SUMMARY"; FAILED=1; }
@@ -20,6 +20,11 @@ cli() {
   local rc=$?
   set -e
   echo "$rc" > "$OUT/$name.rc"
+  if [ "$rc" != 0 ]; then
+    echo "::group::$name exited $rc"
+    cat "$OUT/$name.json" "$OUT/$name.err"
+    echo "::endgroup::"
+  fi
   return 0
 }
 rc() { cat "$OUT/$1.rc"; }
@@ -39,6 +44,7 @@ cli status status
 check "status exit" "$(rc status)" 0
 check "top-up not disabled" "$(j status '.status != "disabled"')" true
 echo "top-up status: $(j status .status)" >> "$SUMMARY"
+[ "$(j status .status)" = operational ] || echo "::warning::top-up status is $(j status .status)"
 
 cli whoami whoami
 check "API key live" "$(rc whoami)" 0
@@ -49,6 +55,7 @@ PAYER="$(j address .address)"
 echo "payer $PAYER, devnet USDC atomic $(j address .usdc_balance_atomic)" >> "$SUMMARY"
 
 cli catalog catalog
+[ "$(rc catalog)" = 0 ] || { fail "catalog exit $(rc catalog)"; exit 1; }
 KIND="$(jq -r --arg s "$SKU" '.bundles[] | select(.sku == $s) | .kind' "$OUT/catalog.json")"
 UNITS="$(jq -r --arg s "$SKU" '.bundles[] | select(.sku == $s) | .units' "$OUT/catalog.json")"
 PRICE="$(jq -r --arg s "$SKU" '.bundles[] | select(.sku == $s) | .price_atomic' "$OUT/catalog.json")"
