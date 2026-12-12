@@ -92,10 +92,10 @@ cli after2 balance
 check "re-reading the receipt credits nothing" "$(j after2 ".tokens.$KIND")" "$((BEFORE + UNITS))"
 
 if [ "${FAILURE_PATHS:-true}" = true ]; then
-  check "unknown bundle" "$(raw POST /api/payments/topup/no_such_sku/prepare "{\"payer\":\"$PAYER\"}")" "404 unknown_bundle"
-  check "invalid payer" "$(raw POST "/api/payments/topup/$SKU/prepare" '{"payer":"not-an-address"}')" "400 invalid_payer"
-  check "unknown memo" "$(raw GET /api/payments/topups/00000000000000000000000000000000)" "404 memo_not_found"
-  check "submit without payment" "$(raw POST "/api/payments/topup/$SKU")" "400 missing_payment_signature"
+  check "unknown bundle" "$(raw POST /api/payments/topup/no_such_sku/prepare "{\"payer\":\"$PAYER\"}")" "404 x402_unknown_bundle"
+  check "invalid payer" "$(raw POST "/api/payments/topup/$SKU/prepare" '{"payer":"not-an-address"}')" "400 x402_invalid_payer"
+  check "unknown memo" "$(raw GET /api/payments/topups/00000000000000000000000000000000)" "404 x402_memo_not_found"
+  check "submit without payment" "$(raw POST "/api/payments/topup/$SKU")" "400 x402_missing_payment_signature"
 
   cli limits limits
   OPEN_LIMIT="$(j limits .open_intents_limit)"
@@ -113,10 +113,10 @@ if [ "${FAILURE_PATHS:-true}" = true ]; then
   done
   check "$OPEN_LIMIT prepares answer 402" "$ok" "$OPEN_LIMIT"
   check "one more open intent is refused" \
-    "$(raw POST "/api/payments/topup/$SKU/prepare" "{\"payer\":\"$PAYER\"}")" "429 too_many_open_intents"
+    "$(raw POST "/api/payments/topup/$SKU/prepare" "{\"payer\":\"$PAYER\"}")" "429 x402_too_many_open_intents"
   sleep 30
   check "prepare rate limit" \
-    "$(raw POST "/api/payments/topup/$SKU/prepare" "{\"payer\":\"$PAYER\"}")" "429 topup_rate_limited"
+    "$(raw POST "/api/payments/topup/$SKU/prepare" "{\"payer\":\"$PAYER\"}")" "429 x402_rate_limited"
   fi
 fi
 

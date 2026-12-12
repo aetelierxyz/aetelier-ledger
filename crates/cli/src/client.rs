@@ -20,8 +20,14 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SUBMIT_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_MESSAGE: usize = 300;
 
-pub const LIMIT_CODES: [&str; 2] = ["topup_user_cap_reached", "topup_service_cap_reached"];
-pub const DISABLED_CODE: &str = "topup_disabled";
+pub const LIMIT_CODES: [&str; 4] = [
+    "x402_user_cap_reached",
+    "x402_service_cap_reached",
+    "topup_user_cap_reached",
+    "topup_service_cap_reached",
+];
+pub const DISABLED_CODES: [&str; 2] = ["x402_disabled", "topup_disabled"];
+pub const RATE_LIMITED_CODES: [&str; 2] = ["x402_rate_limited", "topup_rate_limited"];
 
 pub struct Api {
     http: reqwest::Client,
@@ -240,7 +246,7 @@ impl Api {
 }
 
 fn read_retry_delay(error: &CliError) -> Option<Duration> {
-    let busy = matches!(error.status(), Some(429 | 503)) && error.code() != DISABLED_CODE;
+    let busy = matches!(error.status(), Some(429 | 503)) && !DISABLED_CODES.contains(&error.code());
     busy.then(|| {
         error
             .retry_after()
@@ -371,14 +377,14 @@ mod tests {
     fn json_error_bodies_keep_the_server_code_and_message() {
         let e = http_error(
             403,
-            br#"{"code":"topup_not_allowed","error":"limited to listed accounts"}"#,
+            br#"{"code":"x402_not_allowed","error":"limited to listed accounts"}"#,
         );
         assert_eq!(e.exit, Exit::Auth);
-        assert_eq!(e.code(), "topup_not_allowed");
+        assert_eq!(e.code(), "x402_not_allowed");
         assert_eq!(e.body.message, "limited to listed accounts");
         assert_eq!(e.body.http_status, Some(403));
-        let e = http_error(404, br#"{"code":"memo_not_found"}"#);
-        assert_eq!(e.code(), "memo_not_found");
+        let e = http_error(404, br#"{"code":"x402_memo_not_found"}"#);
+        assert_eq!(e.code(), "x402_memo_not_found");
         assert_eq!(e.body.message, "the server answered HTTP 404");
     }
 
@@ -410,14 +416,16 @@ mod tests {
         }
         let e = http_error(
             429,
-            br#"{"code":"topup_user_cap_reached","resets_at":"tomorrow"}"#,
+            br#"{"code":"x402_user_cap_reached","resets_at":"tomorrow"}"#,
         );
         assert_eq!(e.exit, Exit::Limit);
         assert_eq!(e.body.resets_at, None);
-        let e = http_error(429, br#"{"code":"too_many_open_intents"}"#);
+        let e = http_error(429, br#"{"code":"x402_too_many_open_intents"}"#);
         assert_eq!(e.exit, Exit::Transient);
-        assert_eq!(exit_for(503, "topup_disabled"), Exit::Transient);
-        assert_eq!(exit_for(403, "topup_not_allowed"), Exit::Auth);
+        assert_eq!(exit_for(503, "x402_disabled"), Exit::Transient);
+        assert_eq!(exit_for(429, "topup_user_cap_reached"), Exit::Limit);
+        assert_eq!(exit_for(429, "topup_service_cap_reached"), Exit::Limit);
+        assert_eq!(exit_for(403, "x402_not_allowed"), Exit::Auth);
     }
 
     #[test]
@@ -430,7 +438,11 @@ mod tests {
         let e = unsupported(http_error(404, b"<html>gone</html>"), "GET /x");
         assert_eq!(e.code(), "not_supported");
         for (status, body, code) in [
-            (404, &br#"{"code":"memo_not_found"}"#[..], "memo_not_found"),
+            (
+                404,
+                &br#"{"code":"x402_memo_not_found"}"#[..],
+                "x402_memo_not_found",
+            ),
             (401, &b""[..], "unauthorized"),
             (
                 503,
@@ -481,10 +493,11 @@ mod tests {
                 Some(5),
             ),
             (answer(503, "<html>busy</html>", Some(120)), Some(30)),
-            (answer(503, r#"{"code":"topup_disabled"}"#, None), None),
+            (answer(503, r#"{"code":"x402_disabled"}"#, None), None),
+            (answer(503, r#"{"code":"x402_disabled"}"#, Some(5)), None),
             (answer(503, r#"{"code":"topup_disabled"}"#, Some(5)), None),
             (answer(500, r#"{"code":"internal"}"#, None), None),
-            (answer(404, r#"{"code":"memo_not_found"}"#, None), None),
+            (answer(404, r#"{"code":"x402_memo_not_found"}"#, None), None),
             (CliError::transient("network_error", "down"), None),
         ];
         for (error, delay) in cases {
