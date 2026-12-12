@@ -91,8 +91,8 @@ aetelier-ledger-cli keygen ~/.config/aetelier/payer.json
 export AETELIER_API_KEY=<API key> AETELIER_PAYER_KEYPAIR=~/.config/aetelier/payer.json AETELIER_NETWORK=mainnet
 aetelier-ledger-cli address
 aetelier-ledger-cli limits
-aetelier-ledger-cli buy data_100
+aetelier-ledger-cli buy data_5000
 aetelier-ledger-cli balance
 ```
 
-`address` prints the payer address and its USDC balance on mainnet. Fund that address with only the USDC you mean to spend: every purchase needs the keypair's signature, so its balance bounds what can be bought. `buy data_100` pays 1 USDC for 100 data tokens after the prompt; with `--yes` it runs without one.
+`address` prints the payer address and its USDC balance on mainnet. Fund that address with only the USDC you mean to spend: every purchase needs the keypair's signature, so its balance bounds what can be bought. `buy data_5000` pays 50 USDC for 5,000 data tokens after the prompt; with `--yes` it runs without one.
