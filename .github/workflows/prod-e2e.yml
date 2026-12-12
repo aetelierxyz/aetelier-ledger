@@ -5,7 +5,7 @@ on:
     inputs:
       sku:
         description: Bundle to buy in the happy path
-        default: data_100
+        default: data_5000
         required: true
       failure_paths:
         description: Also run the client-side refusal checks (S3)

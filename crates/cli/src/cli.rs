@@ -63,7 +63,7 @@ pub enum Command {
     Limits,
     #[command(about = "Buy a token bundle with USDC")]
     Buy {
-        #[arg(help = "Bundle id from catalog, for example data_100")]
+        #[arg(help = "Bundle id from catalog, for example data_5000")]
         sku: String,
         #[arg(
             long,
