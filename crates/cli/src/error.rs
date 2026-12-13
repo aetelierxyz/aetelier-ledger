@@ -191,13 +191,13 @@ mod tests {
             bare.to_json(),
             json!({"error": {"code": "missing_api_key", "message": "set it"}})
         );
-        let full = CliError::rejected("intent_failed", "rejected")
+        let full = CliError::rejected("x402_intent_failed", "rejected")
             .with_status(409)
             .with_memo("m1")
             .with_memo("m2");
         assert_eq!(
             full.to_json(),
-            json!({"error": {"code": "intent_failed", "message": "rejected", "http_status": 409, "memo": "m1"}})
+            json!({"error": {"code": "x402_intent_failed", "message": "rejected", "http_status": 409, "memo": "m1"}})
         );
         let outcome = Outcome::from(Err::<Value, _>(full));
         assert_eq!(outcome.exit, Exit::Rejected);
@@ -208,14 +208,14 @@ mod tests {
         let at = DateTime::parse_from_rfc3339("2026-11-28T10:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let limited = CliError::new(Exit::Limit, "topup_user_cap_reached", "cap")
+        let limited = CliError::new(Exit::Limit, "x402_user_cap_reached", "cap")
             .with_status(429)
             .with_retry_after(Some(Duration::from_secs(3600)))
             .with_resets_at(at);
         assert_eq!(
             limited.to_json(),
             json!({"error": {
-                "code": "topup_user_cap_reached",
+                "code": "x402_user_cap_reached",
                 "message": "cap",
                 "http_status": 429,
                 "retry_after_secs": 3600,

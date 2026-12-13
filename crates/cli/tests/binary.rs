@@ -385,7 +385,7 @@ async fn prepare(State(shop): State<Shop>, Json(body): Json<Value>) -> Response 
     ))
     .unwrap();
     let reply = json!({
-        "code": "payment_required",
+        "code": "x402_payment_required",
         "memo": MEMO,
         "transaction": tx.to_base64().unwrap(),
         "expires_at": Utc::now() + chrono::Duration::seconds(25),
@@ -590,7 +590,7 @@ async fn a_rate_limited_prepare_is_tried_once_more_before_anything_is_signed() {
     let shop = Shop::new().refuse(
         429,
         Some(1),
-        json!({"code": "topup_rate_limited", "error": "too many top-up requests"}),
+        json!({"code": "x402_rate_limited", "error": "too many top-up requests"}),
     );
     let url = open(&shop).await;
     let dir = scratch("retry");
@@ -604,7 +604,7 @@ async fn a_rate_limited_prepare_is_tried_once_more_before_anything_is_signed() {
     assert_eq!(shop.count("submit"), 1);
     let stderr = stderr(&out);
     assert!(
-        stderr.contains("warning: prepare answered topup_rate_limited; trying once more in 1 s"),
+        stderr.contains("warning: prepare answered x402_rate_limited; trying once more in 1 s"),
         "{stderr}"
     );
     assert_eq!(stderr.matches("memo: ").count(), 1, "{stderr}");
@@ -627,21 +627,21 @@ async fn prepare_refusals_that_persist_or_are_not_transient_end_the_run_unsigned
             Shop::new().refuse(
                 503,
                 Some(5),
-                json!({"code": "topup_disabled", "error": "x402 top-up is not enabled"}),
+                json!({"code": "x402_disabled", "error": "x402 top-up is not enabled"}),
             ),
-            "topup_disabled",
+            "x402_disabled",
             1,
             Some(5),
         ),
         (
-            Shop::new().refuse(503, None, json!({"code": "topup_disabled"})),
-            "topup_disabled",
+            Shop::new().refuse(503, None, json!({"code": "x402_disabled"})),
+            "x402_disabled",
             1,
             None,
         ),
         (
-            Shop::new().refuse(429, Some(7), json!({"code": "too_many_open_intents"})),
-            "too_many_open_intents",
+            Shop::new().refuse(429, Some(7), json!({"code": "x402_too_many_open_intents"})),
+            "x402_too_many_open_intents",
             1,
             Some(7),
         ),
@@ -671,7 +671,7 @@ async fn cap_refusals_exit_seven_with_the_wait_and_the_reset_time() {
         429,
         Some(3600),
         json!({
-            "code": "topup_user_cap_reached",
+            "code": "x402_user_cap_reached",
             "error": "daily top-up limit reached for this account, try again later",
             "resets_at": "2026-11-29T08:00:00Z",
             "remaining_usdc": "0.0"
@@ -681,7 +681,7 @@ async fn cap_refusals_exit_seven_with_the_wait_and_the_reset_time() {
     let out = run(buy_args(&url, &key), "k").await;
     assert_eq!(code(&out), 7, "{}", stderr(&out));
     let error = json(&out)["error"].clone();
-    assert_eq!(error["code"], "topup_user_cap_reached");
+    assert_eq!(error["code"], "x402_user_cap_reached");
     assert_eq!(error["http_status"], 429);
     assert_eq!(error["retry_after_secs"], 3600);
     assert_eq!(error["resets_at"], "2026-11-29T08:00:00Z");
@@ -690,13 +690,13 @@ async fn cap_refusals_exit_seven_with_the_wait_and_the_reset_time() {
     let older = Shop::new().refuse(
         429,
         None,
-        json!({"code": "topup_service_cap_reached", "error": "daily top-up limit reached on this service"}),
+        json!({"code": "x402_service_cap_reached", "error": "daily top-up limit reached on this service"}),
     );
     let url = open(&older).await;
     let out = run(buy_args(&url, &key), "k").await;
     assert_eq!(code(&out), 7, "{}", stderr(&out));
     let error = json(&out)["error"].clone();
-    assert_eq!(error["code"], "topup_service_cap_reached");
+    assert_eq!(error["code"], "x402_service_cap_reached");
     assert!(error.get("retry_after_secs").is_none());
     assert!(error.get("resets_at").is_none());
     assert_eq!(older.count("prepare"), 1);
@@ -914,13 +914,13 @@ async fn disabled(State(shop): State<Shop>) -> Response {
     shop.record("disabled");
     (
         StatusCode::SERVICE_UNAVAILABLE,
-        Json(json!({"code": "topup_disabled", "error": "x402 top-up is not enabled"})),
+        Json(json!({"code": "x402_disabled", "error": "x402 top-up is not enabled"})),
     )
         .into_response()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn reads_refused_with_topup_disabled_exit_at_once() {
+async fn reads_refused_with_x402_disabled_exit_at_once() {
     let shop = Shop::new();
     let url = serve(
         Router::new()
@@ -941,7 +941,7 @@ async fn reads_refused_with_topup_disabled_exit_at_once() {
             started.elapsed()
         );
         let error = json(&out)["error"].clone();
-        assert_eq!(error["code"], "topup_disabled", "{command:?}");
+        assert_eq!(error["code"], "x402_disabled", "{command:?}");
         assert_eq!(error["http_status"], 503, "{command:?}");
         assert!(error.get("retry_after_secs").is_none(), "{command:?}");
     }

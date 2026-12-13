@@ -43,7 +43,7 @@ mod tests {
         extra.insert("feePayer".into(), json!("fee"));
         extra.insert("memo".into(), json!("m1"));
         let reply = PrepareReply {
-            code: "payment_required".into(),
+            code: "x402_payment_required".into(),
             memo: "m1".into(),
             transaction: "dHg=".into(),
             expires_at: DateTime::parse_from_rfc3339("2026-11-03T10:00:25Z")
@@ -62,7 +62,7 @@ mod tests {
             },
         };
         let expected = json!({
-            "code": "payment_required",
+            "code": "x402_payment_required",
             "memo": "m1",
             "transaction": "dHg=",
             "expires_at": "2026-11-03T10:00:25Z",

@@ -9,7 +9,7 @@ Every command prints exactly one JSON object on stdout, including errors; `--hel
 Release binaries for macOS arm64 and Linux x86_64 and arm64 are attached to each [release](https://github.com/aetelierxyz/aetelier-ledger/releases); the [repository README](../../README.md#install) shows how to download and verify them. From source, with Rust 1.89 or later:
 
 ```bash
-cargo install --locked --git https://github.com/aetelierxyz/aetelier-ledger --tag v0.0.3 aetelier-ledger-cli
+cargo install --locked --git https://github.com/aetelierxyz/aetelier-ledger --tag v0.0.4 aetelier-ledger-cli
 ```
 
 ## Commands
@@ -33,7 +33,7 @@ cargo install --locked --git https://github.com/aetelierxyz/aetelier-ledger --ta
 - `topups --state` takes `open`, `expired`, `settling`, `settled` or `failed`; `--limit` takes 1 to 100 and the server's default is 20. To read the next page, pass a page's `next_before`, when it is not null, as `--before`.
 - `--signature` finds the top-up behind a transaction signature, for example one seen in the payer wallet. It cannot be combined with the other filters.
 - Against a server without these routes, `limits`, `topups` and `whoami` exit 1 with `not_supported`.
-- A read answered 429 or 503 is tried up to three times, after its `Retry-After` (5 s when absent, 30 s at most); one refused with `topup_disabled` exits 6 at once.
+- A read answered 429 or 503 is tried up to three times, after its `Retry-After` (5 s when absent, 30 s at most); one refused with `x402_disabled` exits 6 at once.
 
 ## Settings
 
@@ -58,7 +58,7 @@ A flag wins over its variable.
 
 - The bundle and its price come from `catalog`; the prompt shows bundle, price, network, payer and, for a non-default URL, the host. `--yes` skips the prompt; without a terminal and without `--yes` the purchase is refused.
 - With a reachable RPC on the chosen network, a missing USDC account or a short balance stops the purchase before anything is created; an unreachable RPC only prints a warning.
-- A prepare refused with `topup_rate_limited`, `KEY_CHECK_UNAVAILABLE` or another 503 is sent once more after its `Retry-After` (5 s when absent), if that wait is 60 s or less. `topup_disabled`, `too_many_open_intents` and the 24 h caps are never retried. Nothing is signed before a prepare succeeds.
+- A prepare refused with `x402_rate_limited`, `KEY_CHECK_UNAVAILABLE` or another 503 is sent once more after its `Retry-After` (5 s when absent), if that wait is 60 s or less. `x402_disabled`, `x402_too_many_open_intents` and the 24 h caps are never retried. Nothing is signed before a prepare succeeds.
 - The server's payment requirements must name the chosen network, the USDC mint of that network, the confirmed amount, the prepared memo and a fee payer other than you, and the signing window must still be open.
 - The transaction is rebuilt locally from those requirements and signed only if it is byte-for-byte identical to the one the server prepared.
 
@@ -79,7 +79,7 @@ A flag wins over its variable.
 | 4 | Payment rejected or expired, or not enough USDC |
 | 5 | Pending: still settling, or the outcome after submitting is unknown (no answer, 5xx); run `receipt <memo>` |
 | 6 | Temporary failure before any payment was sent (429, 5xx, network); safe to retry, after `retry_after_secs` when given |
-| 7 | Limit reached: the account's or the service's rolling 24 h top-up cap (`topup_user_cap_reached`, `topup_service_cap_reached`); the same bundle is refused until `resets_at`, when given; `limits` shows what is left on the account |
+| 7 | Limit reached: the account's or the service's rolling 24 h top-up cap (`x402_user_cap_reached`, `x402_service_cap_reached`); the same bundle is refused until `resets_at`, when given; `limits` shows what is left on the account |
 
 Errors print `{"error":{"code","message","http_status","memo","retry_after_secs","resets_at"}}`. `http_status` and `memo` appear when known, `retry_after_secs` when the server sent `Retry-After`, and `resets_at` (RFC 3339, UTC) when the server says when a cap frees enough for the bundle. `receipt` prints the server's reply and exits 0, 4 or 5 by state; a state or failure this version does not know exits 5 and is printed as the server sent it.
 

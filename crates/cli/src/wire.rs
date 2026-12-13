@@ -257,21 +257,21 @@ mod tests {
     fn bare_reply_wire() {
         assert_wire(
             &TopupReply {
-                code: "memo_not_found".into(),
+                code: "x402_memo_not_found".into(),
                 error: None,
                 receipt: None,
                 balance: None,
             },
-            json!({"code": "memo_not_found"}),
+            json!({"code": "x402_memo_not_found"}),
         );
         assert_wire(
             &TopupReply {
-                code: "topup_unavailable".into(),
+                code: "x402_unavailable".into(),
                 error: Some("try again".into()),
                 receipt: None,
                 balance: None,
             },
-            json!({"code": "topup_unavailable", "error": "try again"}),
+            json!({"code": "x402_unavailable", "error": "try again"}),
         );
     }
 

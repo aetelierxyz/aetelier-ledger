@@ -202,7 +202,7 @@ pub mod tests {
         extra.insert("memo".into(), json!(MEMO));
         let now: DateTime<Utc> = Utc::now();
         let reply = PrepareReply {
-            code: "payment_required".into(),
+            code: "x402_payment_required".into(),
             memo: MEMO.into(),
             transaction: tx.to_base64().unwrap(),
             expires_at: now + Span::seconds(25),

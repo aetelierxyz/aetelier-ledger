@@ -10,7 +10,9 @@ use solana_keypair::Keypair;
 use solana_signer::Signer;
 use tokio::time::Instant;
 
-use crate::client::{Api, DEFAULT_RETRY_AFTER, DISABLED_CODE, SubmitAnswer, http_error};
+use crate::client::{
+    Api, DEFAULT_RETRY_AFTER, DISABLED_CODES, RATE_LIMITED_CODES, SubmitAnswer, http_error,
+};
 use crate::config::Endpoint;
 use crate::error::{CliError, Exit};
 use crate::printable;
@@ -113,10 +115,13 @@ pub fn rpc_network_mismatch(network: &str, genesis_hash: &str) -> CliError {
 }
 
 pub fn prepare_retry_delay(error: &CliError) -> Option<Duration> {
-    let retryable = match error.code() {
-        DISABLED_CODE => false,
-        "topup_rate_limited" | "KEY_CHECK_UNAVAILABLE" => true,
-        _ => error.status() == Some(503),
+    let code = error.code();
+    let retryable = if DISABLED_CODES.contains(&code) {
+        false
+    } else {
+        RATE_LIMITED_CODES.contains(&code)
+            || code == "KEY_CHECK_UNAVAILABLE"
+            || error.status() == Some(503)
     };
     let delay = error.retry_after().unwrap_or(DEFAULT_RETRY_AFTER);
     (retryable && delay <= PREPARE_RETRY_LIMIT).then_some(delay)
@@ -627,7 +632,7 @@ mod tests {
     fn final_failures_are_rejections_with_memo_and_status() {
         let e = finish(
             reply(
-                "intent_failed",
+                "x402_intent_failed",
                 receipt(ReceiptState::Failed, Some(ReceiptFailure::VerifyRejected)),
                 None,
             ),
@@ -638,7 +643,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e.exit, Exit::Rejected);
-        assert_eq!(e.code(), "intent_failed");
+        assert_eq!(e.code(), "x402_intent_failed");
         assert_eq!(e.body.message, "insufficient_funds");
         assert_eq!(e.body.http_status, Some(409));
         assert_eq!(e.body.memo.as_deref(), Some("m1"));
@@ -648,7 +653,7 @@ mod tests {
     fn not_landed_failures_stay_pending() {
         let e = finish(
             reply(
-                "intent_failed",
+                "x402_intent_failed",
                 receipt(ReceiptState::Failed, Some(ReceiptFailure::NotLanded)),
                 None,
             ),
@@ -691,7 +696,7 @@ mod tests {
         let mut expired = receipt(ReceiptState::Expired, None);
         expired.units = 5;
         let e = finish(
-            reply("intent_expired", expired, None),
+            reply("x402_intent_expired", expired, None),
             "m1",
             Network::SolanaDevnet,
             None,
@@ -709,7 +714,7 @@ mod tests {
         };
         let cases = [
             (
-                refusal(429, r#"{"code":"topup_rate_limited"}"#, Some(12)),
+                refusal(429, r#"{"code":"x402_rate_limited"}"#, Some(12)),
                 Some(12),
             ),
             (
@@ -717,25 +722,34 @@ mod tests {
                 Some(5),
             ),
             (
-                refusal(503, r#"{"code":"topup_unavailable"}"#, None),
+                refusal(503, r#"{"code":"x402_unavailable"}"#, None),
                 Some(5),
             ),
             (refusal(503, "<html>busy</html>", Some(60)), Some(60)),
+            (refusal(503, r#"{"code":"x402_disabled"}"#, Some(5)), None),
+            (
+                refusal(429, r#"{"code":"topup_rate_limited"}"#, Some(12)),
+                Some(12),
+            ),
             (refusal(503, r#"{"code":"topup_disabled"}"#, Some(5)), None),
-            (
-                refusal(503, r#"{"code":"topup_unavailable"}"#, Some(61)),
-                None,
-            ),
-            (
-                refusal(429, r#"{"code":"too_many_open_intents"}"#, Some(3)),
-                None,
-            ),
             (
                 refusal(429, r#"{"code":"topup_user_cap_reached"}"#, Some(30)),
                 None,
             ),
             (
-                refusal(429, r#"{"code":"topup_service_cap_reached"}"#, None),
+                refusal(503, r#"{"code":"x402_unavailable"}"#, Some(61)),
+                None,
+            ),
+            (
+                refusal(429, r#"{"code":"x402_too_many_open_intents"}"#, Some(3)),
+                None,
+            ),
+            (
+                refusal(429, r#"{"code":"x402_user_cap_reached"}"#, Some(30)),
+                None,
+            ),
+            (
+                refusal(429, r#"{"code":"x402_service_cap_reached"}"#, None),
                 None,
             ),
             (refusal(500, r#"{"code":"internal"}"#, None), None),
