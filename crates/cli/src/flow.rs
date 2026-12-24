@@ -18,7 +18,7 @@ use crate::error::{CliError, Exit};
 use crate::printable;
 use crate::rpc::{UsdcBalance, usdc_display};
 use crate::verify::{Expectation, check_prepare};
-use crate::wire::{BundleEntry, Catalog, ReceiptState, TopupReceipt, TopupReply};
+use crate::wire::{BundleEntry, Catalog, PassEntry, ReceiptState, TopupReceipt, TopupReply};
 
 pub trait Confirm {
     fn confirm(&mut self, summary: &str) -> Result<bool, CliError>;
@@ -93,6 +93,65 @@ pub struct BuyPlan<'a> {
     pub endpoint: &'a Endpoint,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    pub sku: String,
+    pub units: i64,
+    pub compute_units: Option<i64>,
+    pub price_atomic: u64,
+    pub contents: String,
+}
+
+impl Item {
+    pub fn find(catalog: &Catalog, sku: &str) -> Option<Self> {
+        catalog
+            .bundle(sku)
+            .map(Self::from)
+            .or_else(|| catalog.pass(sku).map(Self::from))
+    }
+
+    fn amounts(&self) -> String {
+        match self.compute_units {
+            None => format!("{} units", self.units),
+            Some(compute) => format!("{} data and {compute} compute units", self.units),
+        }
+    }
+}
+
+impl From<&BundleEntry> for Item {
+    fn from(bundle: &BundleEntry) -> Self {
+        Self {
+            sku: bundle.sku.clone(),
+            units: bundle.units,
+            compute_units: None,
+            price_atomic: bundle.price_atomic,
+            contents: format!(
+                "{} {} tokens",
+                bundle.units,
+                printable(bundle.kind.as_str())
+            ),
+        }
+    }
+}
+
+impl From<&PassEntry> for Item {
+    fn from(pass: &PassEntry) -> Self {
+        Self {
+            sku: pass.sku.clone(),
+            units: pass.data_units,
+            compute_units: Some(pass.compute_units),
+            price_atomic: pass.price_atomic,
+            contents: format!(
+                "{} plan for {} days, not renewed, with {} data and {} compute tokens",
+                printable(&pass.tier),
+                pass.days,
+                pass.data_units,
+                pass.compute_units
+            ),
+        }
+    }
+}
+
 pub fn receipt_exit(receipt: &TopupReceipt) -> Exit {
     match receipt.state {
         ReceiptState::Settled => Exit::Ok,
@@ -127,22 +186,24 @@ pub fn prepare_retry_delay(error: &CliError) -> Option<Duration> {
     (retryable && delay <= PREPARE_RETRY_LIMIT).then_some(delay)
 }
 
-pub fn check_receipt(
-    receipt: &TopupReceipt,
-    memo: &str,
-    bundle: &BundleEntry,
-) -> Result<(), CliError> {
+pub fn check_receipt(receipt: &TopupReceipt, memo: &str, item: &Item) -> Result<(), CliError> {
     let mut differences = Vec::new();
     if receipt.memo != memo {
         differences.push(format!("memo {}", printable(&receipt.memo)));
     }
-    if receipt.sku != bundle.sku {
+    if receipt.sku != item.sku {
         differences.push(format!("bundle {}", printable(&receipt.sku)));
     }
-    if receipt.units != bundle.units {
+    if receipt.units != item.units {
         differences.push(format!("{} units", receipt.units));
     }
-    if receipt.amount != bundle.price_atomic {
+    if receipt.compute_units != item.compute_units {
+        differences.push(match receipt.compute_units {
+            Some(compute) => format!("{compute} compute units"),
+            None => "no compute units".into(),
+        });
+    }
+    if receipt.amount != item.price_atomic {
         differences.push(format!("{} atomic USDC", receipt.amount));
     }
     if differences.is_empty() {
@@ -151,11 +212,11 @@ pub fn check_receipt(
     Err(CliError::refused(
         "receipt_mismatch",
         format!(
-            "the receipt shows {} for a purchase of {} ({} units for {} atomic USDC); check receipt {memo} before buying again",
+            "the receipt shows {} for a purchase of {} ({} for {} atomic USDC); check receipt {memo} before buying again",
             differences.join(", "),
-            bundle.sku,
-            bundle.units,
-            bundle.price_atomic
+            item.sku,
+            item.amounts(),
+            item.price_atomic
         ),
     )
     .with_memo(memo))
@@ -166,7 +227,7 @@ async fn check_funds<B: UsdcBalance>(
     network: Network,
     network_name: &str,
     payer: &Address,
-    bundle: &BundleEntry,
+    item: &Item,
     warn: &mut dyn FnMut(&str),
 ) -> Result<(), CliError> {
     match source.genesis_hash().await {
@@ -188,13 +249,13 @@ async fn check_funds<B: UsdcBalance>(
             "no_usdc_account",
             format!("{payer} has no USDC account yet; send USDC to {payer} first"),
         )),
-        Ok(Some(held)) if held < bundle.price_atomic => Err(CliError::rejected(
+        Ok(Some(held)) if held < item.price_atomic => Err(CliError::rejected(
             "insufficient_usdc",
             format!(
                 "{payer} holds {} USDC, {} costs {} USDC",
                 usdc_display(held),
-                bundle.sku,
-                usdc_display(bundle.price_atomic)
+                item.sku,
+                usdc_display(item.price_atomic)
             ),
         )),
         Ok(Some(_)) => Ok(()),
@@ -248,29 +309,23 @@ pub async fn buy<B: UsdcBalance, C: Confirm>(
     api.require_api_key()?;
     let payer = plan.payer.pubkey();
     let catalog: Catalog = api.catalog().await?;
-    let Some(bundle) = catalog.bundle(plan.sku).cloned() else {
+    let Some(item) = Item::find(&catalog, plan.sku) else {
         return Err(CliError::usage(
             "unknown_sku",
-            format!("{} is not a bundle; run catalog for the list", plan.sku),
+            format!(
+                "{} is not a bundle or a pass; run catalog for the list",
+                plan.sku
+            ),
         ));
     };
     if let Some(source) = balance {
-        check_funds(
-            source,
-            plan.network,
-            plan.network_name,
-            &payer,
-            &bundle,
-            warn,
-        )
-        .await?;
+        check_funds(source, plan.network, plan.network_name, &payer, &item, warn).await?;
     }
     let mut summary = format!(
-        "Buy {}: {} {} tokens for {} USDC on {}\nPayer: {payer}",
-        bundle.sku,
-        bundle.units,
-        printable(bundle.kind.as_str()),
-        usdc_display(bundle.price_atomic),
+        "Buy {}: {} for {} USDC on {}\nPayer: {payer}",
+        item.sku,
+        item.contents,
+        usdc_display(item.price_atomic),
         plan.network_name
     );
     if !plan.endpoint.is_default {
@@ -285,7 +340,7 @@ pub async fn buy<B: UsdcBalance, C: Confirm>(
     let expectation = Expectation {
         network: plan.network,
         payer,
-        amount: bundle.price_atomic,
+        amount: item.price_atomic,
         mainnet_treasury: plan.mainnet_treasury,
     };
     let mut tx =
@@ -313,7 +368,7 @@ pub async fn buy<B: UsdcBalance, C: Confirm>(
             ));
         }
     };
-    settle(api, answer, &memo, plan.network, plan.wait, &bundle).await
+    settle(api, answer, &memo, plan.network, plan.wait, &item).await
 }
 
 async fn settle(
@@ -322,17 +377,17 @@ async fn settle(
     memo: &str,
     network: Network,
     wait: Wait,
-    bundle: &BundleEntry,
+    item: &Item,
 ) -> Result<Value, CliError> {
     match (answer.status, answer.reply) {
         (202, _) => {
             let first = answer.retry_after;
             poll(api, memo, wait, first)
                 .await
-                .and_then(|reply| finish(reply, memo, network, None, bundle))
+                .and_then(|reply| finish(reply, memo, network, None, item))
         }
         (status @ (200 | 409 | 410), Some(reply)) if reply.receipt.is_some() => {
-            finish(reply, memo, network, Some(status), bundle)
+            finish(reply, memo, network, Some(status), item)
         }
         (status @ 400..=499, _) => Err(http_error(status, &answer.body)
             .with_retry_after(answer.retry_after)
@@ -387,7 +442,7 @@ fn finish(
     memo: &str,
     network: Network,
     status: Option<u16>,
-    bundle: &BundleEntry,
+    item: &Item,
 ) -> Result<Value, CliError> {
     let Some(receipt) = reply.receipt.clone() else {
         return Err(CliError::transient(
@@ -400,7 +455,7 @@ fn finish(
         Some(status) => error.with_status(status),
         None => error,
     };
-    check_receipt(&receipt, memo, bundle).map_err(with_status)?;
+    check_receipt(&receipt, memo, item).map_err(with_status)?;
     match receipt_exit(&receipt) {
         Exit::Ok => {
             let signature = receipt.signature.clone();
@@ -465,14 +520,14 @@ mod tests {
     const DEVNET_GENESIS: &str = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
     const MAINNET_GENESIS: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 
-    fn bundle() -> BundleEntry {
-        BundleEntry {
+    fn bundle() -> Item {
+        Item::from(&BundleEntry {
             sku: "data_100".into(),
             kind: TokenKind::Data,
             units: 100,
             price_atomic: 1_000_000,
             price_usdc: "1.0".into(),
-        }
+        })
     }
 
     fn receipt(state: ReceiptState, failure: Option<ReceiptFailure>) -> TopupReceipt {
@@ -483,6 +538,7 @@ mod tests {
             sku: "data_100".into(),
             kind: TokenKind::Data,
             units: 100,
+            compute_units: None,
             amount: 1_000_000,
             asset: Network::DEVNET_USDC.into(),
             network: Network::DEVNET_CAIP2.into(),
@@ -836,5 +892,60 @@ mod tests {
 
         let (result, _) = funds(&Balanceless(Ok(Some(10)))).await;
         assert_eq!(result.unwrap_err().code(), "insufficient_usdc");
+    }
+
+    fn pass() -> PassEntry {
+        PassEntry {
+            sku: "pass_pro_30d".into(),
+            tier: "pro".into(),
+            days: 30,
+            data_units: 9_000,
+            compute_units: 4_500,
+            price_atomic: 125_000_000,
+            price_usdc: "125.0".into(),
+        }
+    }
+
+    #[test]
+    fn a_pass_is_found_by_name_and_described_with_both_amounts() {
+        let catalog = Catalog {
+            bundles: vec![],
+            passes: vec![pass()],
+        };
+        let item = Item::find(&catalog, "pass_pro_30d").unwrap();
+        assert_eq!((item.units, item.compute_units), (9_000, Some(4_500)));
+        assert_eq!(
+            item.contents,
+            "pro plan for 30 days, not renewed, with 9000 data and 4500 compute tokens"
+        );
+        assert_eq!(Item::find(&catalog, "pass_dev_30d"), None);
+    }
+
+    #[test]
+    fn a_pass_receipt_must_show_the_name_both_amounts_and_the_price() {
+        let good = || TopupReceipt {
+            sku: "pass_pro_30d".into(),
+            units: 9_000,
+            compute_units: Some(4_500),
+            amount: 125_000_000,
+            ..receipt(ReceiptState::Settled, None)
+        };
+        let item = Item::from(&pass());
+        assert!(check_receipt(&good(), "m1", &item).is_ok());
+        type Change = fn(&mut TopupReceipt);
+        let changes: [(Change, &str); 5] = [
+            (|r| r.sku = "pass_dev_30d".into(), "pass_dev_30d"),
+            (|r| r.units = 1, "1 units"),
+            (|r| r.compute_units = Some(2), "2 compute units"),
+            (|r| r.compute_units = None, "no compute units"),
+            (|r| r.amount = 3, "3 atomic USDC"),
+        ];
+        for (change, shown) in changes {
+            let mut wrong = good();
+            change(&mut wrong);
+            let error = check_receipt(&wrong, "m1", &item).unwrap_err();
+            assert_eq!(error.code(), "receipt_mismatch");
+            assert!(error.to_string().contains(shown), "{error}");
+        }
     }
 }

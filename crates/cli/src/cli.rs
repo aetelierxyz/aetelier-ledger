@@ -61,9 +61,9 @@ pub enum Command {
         about = "Show your top-up limits: the rolling 24 h cap, what is committed and left, open intents and prepares left"
     )]
     Limits,
-    #[command(about = "Buy a token bundle with USDC")]
+    #[command(about = "Buy a token bundle or a 30-day pass with USDC")]
     Buy {
-        #[arg(help = "Bundle id from catalog, for example data_5000")]
+        #[arg(help = "Bundle or pass id from catalog, for example data_5000 or pass_dev_30d")]
         sku: String,
         #[arg(
             long,
