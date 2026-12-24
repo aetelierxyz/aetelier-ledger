@@ -27,7 +27,7 @@ fn signature(text: &str) -> Result<String, String> {
 #[command(
     name = "aetelier-ledger-cli",
     version,
-    about = "Inspect Aetelier token balances and buy token bundles with USDC over x402. Every result is one JSON object on stdout; the API key is read from AETELIER_API_KEY."
+    about = "Inspect Aetelier token balances and buy token bundles and 30-day passes with USDC over x402. Every result is one JSON object on stdout; the API key is read from AETELIER_API_KEY."
 )]
 pub struct Cli {
     #[arg(
@@ -44,7 +44,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    #[command(about = "List bundles, plans and prices")]
+    #[command(about = "List bundles, 30-day passes, card plans and prices")]
     Catalog,
     #[command(about = "Show whether USDC top-ups are operational, degraded or disabled")]
     Status,

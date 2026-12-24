@@ -192,7 +192,7 @@ pub fn check_receipt(receipt: &TopupReceipt, memo: &str, item: &Item) -> Result<
         differences.push(format!("memo {}", printable(&receipt.memo)));
     }
     if receipt.sku != item.sku {
-        differences.push(format!("bundle {}", printable(&receipt.sku)));
+        differences.push(format!("sku {}", printable(&receipt.sku)));
     }
     if receipt.units != item.units {
         differences.push(format!("{} units", receipt.units));
@@ -728,7 +728,7 @@ mod tests {
         type Edit = fn(&mut TopupReceipt);
         let edits: [(Edit, &str); 4] = [
             (|r| r.memo = "m2".into(), "memo m2"),
-            (|r| r.sku = "data_1000".into(), "bundle data_1000"),
+            (|r| r.sku = "data_1000".into(), "sku data_1000"),
             (|r| r.units = 1000, "1000 units"),
             (|r| r.amount = 10_000_000, "10000000 atomic USDC"),
         ];
