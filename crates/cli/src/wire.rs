@@ -32,13 +32,30 @@ pub struct BundleEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassEntry {
+    pub sku: String,
+    pub tier: String,
+    pub days: i64,
+    pub data_units: i64,
+    pub compute_units: i64,
+    pub price_atomic: u64,
+    pub price_usdc: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
     pub bundles: Vec<BundleEntry>,
+    #[serde(default)]
+    pub passes: Vec<PassEntry>,
 }
 
 impl Catalog {
     pub fn bundle(&self, sku: &str) -> Option<&BundleEntry> {
         self.bundles.iter().find(|b| b.sku == sku)
+    }
+
+    pub fn pass(&self, sku: &str) -> Option<&PassEntry> {
+        self.passes.iter().find(|p| p.sku == sku)
     }
 }
 
@@ -69,6 +86,8 @@ pub struct TopupReceipt {
     pub sku: String,
     pub kind: TokenKind,
     pub units: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_units: Option<i64>,
     pub amount: u64,
     pub asset: String,
     pub network: String,
@@ -139,6 +158,7 @@ mod tests {
             sku: "data_100".into(),
             kind: TokenKind::Data,
             units: 100,
+            compute_units: None,
             amount: 1_000_000,
             asset: "mint".into(),
             network: "solana:net".into(),

@@ -1,6 +1,6 @@
 # aetelier-ledger-cli
 
-Inspect Aetelier token balances and buy token bundles with USDC over x402 on Solana.
+Inspect Aetelier token balances and buy token bundles and 30-day passes with USDC over x402 on Solana.
 
 Every command prints exactly one JSON object on stdout, including errors; `--help` and `--version` print plain text. Prompts, warnings and the memo of a prepared payment go to stderr.
 
@@ -9,19 +9,19 @@ Every command prints exactly one JSON object on stdout, including errors; `--hel
 Release binaries for macOS arm64 and Linux x86_64 and arm64 are attached to each [release](https://github.com/aetelierxyz/aetelier-ledger/releases); the [repository README](../../README.md#install) shows how to download and verify them. From source, with Rust 1.89 or later:
 
 ```bash
-cargo install --locked --git https://github.com/aetelierxyz/aetelier-ledger --tag v0.0.4 aetelier-ledger-cli
+cargo install --locked --git https://github.com/aetelierxyz/aetelier-ledger --tag v0.0.5 aetelier-ledger-cli
 ```
 
 ## Commands
 
 | Command | What it does | Needs |
 |---|---|---|
-| `catalog` | Bundles, plans and prices | nothing |
+| `catalog` | Bundles, 30-day passes, card plans and prices | nothing |
 | `status` | Whether USDC top-ups are `operational`, `degraded` or `disabled` | nothing |
 | `balance` | Token balances and entitlements | API key |
 | `history [--limit N] [--offset N]` | Ledger entries, newest first | API key |
 | `limits` | Your rolling 24 h top-up cap, what is committed and left, when the next amount frees up, open intents and prepares left | API key |
-| `buy <sku> [--yes] [--wait S]` | Pays for a bundle and waits for settlement (default 180 s) | API key, keypair, network |
+| `buy <sku> [--yes] [--wait S]` | Pays for a bundle or a 30-day pass and waits for settlement (default 180 s) | API key, keypair, network |
 | `receipt <memo> [--wait S]` | Receipt of a top-up, optionally waiting for a final state | API key |
 | `topups [--state S] [--limit N] [--before T]` | Your top-ups, newest first | API key |
 | `topups --signature SIG` | The top-up paid by one transaction | API key |
@@ -56,17 +56,21 @@ A flag wins over its variable.
 
 ## What `buy` checks before signing
 
-- The bundle and its price come from `catalog`; the prompt shows bundle, price, network, payer and, for a non-default URL, the host. `--yes` skips the prompt; without a terminal and without `--yes` the purchase is refused.
+- The bundle or pass and its price come from `catalog`; the prompt shows bundle or pass, price, network, payer and, for a non-default URL, the host. `--yes` skips the prompt; without a terminal and without `--yes` the purchase is refused.
 - With a reachable RPC on the chosen network, a missing USDC account or a short balance stops the purchase before anything is created; an unreachable RPC only prints a warning.
 - A prepare refused with `x402_rate_limited`, `KEY_CHECK_UNAVAILABLE` or another 503 is sent once more after its `Retry-After` (5 s when absent), if that wait is 60 s or less. `x402_disabled`, `x402_too_many_open_intents` and the 24 h caps are never retried. Nothing is signed before a prepare succeeds.
 - The server's payment requirements must name the chosen network, the USDC mint of that network, the confirmed amount, the prepared memo and a fee payer other than you, and the signing window must still be open.
 - The transaction is rebuilt locally from those requirements and signed only if it is byte-for-byte identical to the one the server prepared.
 
+## 30-day passes
+
+A plan can also be bought in USDC as a 30-day pass, `pass_dev_30d`, `pass_pro_30d` or `pass_max_30d`. It credits the same units and gives the same features as the monthly plan for 30 days, and it does not renew. Buying the same pass again adds 30 days and credits its units again. A pass cannot be bought if the plan would then end more than 90 days after the day of purchase. An account can hold only one plan at a time, and a monthly plan whose renewal payment has failed still counts as one.
+
 ## After the payment is sent
 
 - Right after prepare, before signing, `buy` prints the memo to stderr on a line of its own, exactly `memo: <memo>`, followed by a line of advice; `sed -n 's/^memo: //p'` on the saved stderr extracts it. If the run is interrupted, `receipt <memo>` tells whether the payment landed; run it before buying again.
 - A submitted payment is never retried automatically.
-- The receipt must show the memo, bundle, units and amount bought. Anything else exits 2 with `receipt_mismatch` and the memo: check `receipt <memo>` before buying again.
+- The receipt must show the memo, sku, units and amount bought. Anything else exits 2 with `receipt_mismatch` and the memo: check `receipt <memo>` before buying again.
 
 ## Exit codes
 
@@ -76,12 +80,12 @@ A flag wins over its variable.
 | 1 | Usage or configuration error |
 | 2 | Refused for safety, or declined; after paying, a receipt that does not match the purchase (`receipt_mismatch`): read `receipt <memo>` before buying again |
 | 3 | Not authorised (401, 403) |
-| 4 | Payment rejected or expired, or not enough USDC |
+| 4 | Payment rejected or expired, not enough USDC, or a pass that cannot be bought (`x402_card_plan_open`, `x402_other_pass_active`, `x402_pass_too_far_ahead`): nothing is charged |
 | 5 | Pending: still settling, or the outcome after submitting is unknown (no answer, 5xx); run `receipt <memo>` |
 | 6 | Temporary failure before any payment was sent (429, 5xx, network); safe to retry, after `retry_after_secs` when given |
-| 7 | Limit reached: the account's or the service's rolling 24 h top-up cap (`x402_user_cap_reached`, `x402_service_cap_reached`); the same bundle is refused until `resets_at`, when given; `limits` shows what is left on the account |
+| 7 | Limit reached: the account's or the service's rolling 24 h top-up cap (`x402_user_cap_reached`, `x402_service_cap_reached`); the same purchase is refused until `resets_at`, when given; `limits` shows what is left on the account |
 
-Errors print `{"error":{"code","message","http_status","memo","retry_after_secs","resets_at"}}`. `http_status` and `memo` appear when known, `retry_after_secs` when the server sent `Retry-After`, and `resets_at` (RFC 3339, UTC) when the server says when a cap frees enough for the bundle. `receipt` prints the server's reply and exits 0, 4 or 5 by state; a state or failure this version does not know exits 5 and is printed as the server sent it.
+Errors print `{"error":{"code","message","http_status","memo","retry_after_secs","resets_at"}}`. `http_status` and `memo` appear when known, `retry_after_secs` when the server sent `Retry-After`, and `resets_at` (RFC 3339, UTC) when the server says when a cap frees enough for the purchase. `receipt` prints the server's reply and exits 0, 4 or 5 by state; a state or failure this version does not know exits 5 and is printed as the server sent it.
 
 ## Example
 

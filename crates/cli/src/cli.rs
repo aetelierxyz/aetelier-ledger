@@ -27,7 +27,7 @@ fn signature(text: &str) -> Result<String, String> {
 #[command(
     name = "aetelier-ledger-cli",
     version,
-    about = "Inspect Aetelier token balances and buy token bundles with USDC over x402. Every result is one JSON object on stdout; the API key is read from AETELIER_API_KEY."
+    about = "Inspect Aetelier token balances and buy token bundles and 30-day passes with USDC over x402. Every result is one JSON object on stdout; the API key is read from AETELIER_API_KEY."
 )]
 pub struct Cli {
     #[arg(
@@ -44,7 +44,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    #[command(about = "List bundles, plans and prices")]
+    #[command(about = "List bundles, 30-day passes, card plans and prices")]
     Catalog,
     #[command(about = "Show whether USDC top-ups are operational, degraded or disabled")]
     Status,
@@ -61,9 +61,9 @@ pub enum Command {
         about = "Show your top-up limits: the rolling 24 h cap, what is committed and left, open intents and prepares left"
     )]
     Limits,
-    #[command(about = "Buy a token bundle with USDC")]
+    #[command(about = "Buy a token bundle or a 30-day pass with USDC")]
     Buy {
-        #[arg(help = "Bundle id from catalog, for example data_5000")]
+        #[arg(help = "Bundle or pass id from catalog, for example data_5000 or pass_dev_30d")]
         sku: String,
         #[arg(
             long,
